@@ -1,4 +1,14 @@
-# scoring-stage
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="./docs/brand/scoring-stage-wordmark-dark.svg"><img alt="Scoring Stage" src="./docs/brand/scoring-stage-wordmark-light.svg"></picture></h1>
+
+A controlled space for AI ensembles to perform and record without unwanted outside noise.
+
+**Explore the suite**
+
+<p>
+<a href="https://github.com/jystringfellow/kapellmeister"><picture><source media="(prefers-color-scheme: dark)" srcset="./docs/brand/kapellmeister-badge-dark.svg"><img alt="Kapellmeister" src="./docs/brand/kapellmeister-badge-light.svg"></picture></a>
+<a href="https://github.com/jystringfellow/scoring-stage"><picture><source media="(prefers-color-scheme: dark)" srcset="./docs/brand/scoring-stage-badge-dark.svg"><img alt="Scoring Stage" src="./docs/brand/scoring-stage-badge-light.svg"></picture></a>
+<a href="https://github.com/jystringfellow/metronome"><picture><source media="(prefers-color-scheme: dark)" srcset="./docs/brand/metronome-badge-dark.svg"><img alt="Metronome" src="./docs/brand/metronome-badge-light.svg"></picture></a>
+</p>
 
 `stage` runs coding agents (Claude Code, Codex, Copilot CLI, Antigravity, and anything else packaged as a kit) in
 [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVMs with every permission prompt off. The sandbox is
