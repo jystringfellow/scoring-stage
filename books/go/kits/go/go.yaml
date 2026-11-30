@@ -4,7 +4,8 @@ kind: mixin
 displayName: Go
 description: >-
   A Go toolchain with a C compiler for the race detector. Modules come
-  through the Go module proxy and are checked against the checksum database.
+  through the Go module proxy, which serves module archives from Google Cloud
+  Storage, and are checked against the checksum database.
 
 args:
   go:
@@ -28,6 +29,7 @@ capabilities:
         allow:
           - proxy.golang.org
           - sum.golang.org
+          - storage.googleapis.com
 
   - type: com.docker.sandbox/lifecycle@1
     config:
