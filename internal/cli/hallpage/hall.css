@@ -240,6 +240,10 @@ aside {
   background: var(--second-ink);
 }
 
+.dot.state-succeeded {
+  background: var(--accent-ink);
+}
+
 .dot.state-gone,
 .dot.state-failed {
   background: var(--bad);
@@ -472,16 +476,76 @@ aside {
   overflow-wrap: anywhere;
 }
 
-.run {
+.open-runs {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border-color: transparent;
+  text-align: left;
+}
+
+.open-runs:hover {
+  border-color: var(--line2);
 }
 
 .run-head {
   display: flex;
-  justify-content: space-between;
+  align-items: baseline;
   gap: 8px;
+  min-width: 0;
+}
+
+.run-head code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-tokens {
+  flex: none;
+  white-space: nowrap;
+}
+
+#runs-body {
+  padding: 20px;
+}
+
+.finished-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.finished {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+
+.finished p {
+  margin: 4px 0 0;
+}
+
+.finished-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.run-title {
+  font-weight: 600;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .bar {

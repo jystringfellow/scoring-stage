@@ -4,11 +4,15 @@ const pollEvery = 2000;
 const expanded = new Set();
 const openTails = new Set();
 const graphPick = {};
+const linkedOpen = new Set();
+const restingOrder = ["stopped", "gone"];
 const themeKey = "stage-hall-mode";
 const guideKey = "stage-hall-guide";
 const sessionOrder = ["working", "waiting", "idle", "exited", "unknown"];
 let graphSlug = "";
 let pendingGraph = "";
+let runsRepository = "";
+let pendingRuns = "";
 let showResting = false;
 let latest = null;
 let drawnStages = "";
@@ -259,6 +263,12 @@ function addDetails(parent, stage) {
     parent.appendChild(el("p", "The hall shows these commands and never runs them.", "muted"));
     addCommand(parent, "stage shell " + stage.slug, "a login shell in the repository");
     addCommand(parent, "stage ship " + stage.slug, "review its commit, then push it");
+  } else if (stage.state === "gone") {
+    parent.appendChild(el("p", "Its sandbox and task are gone. The hall keeps this last view for [hall] keep in your config.toml, 30 days by default, then forgets it.", "muted"));
+  } else {
+    parent.appendChild(el("h3", "In your terminal"));
+    parent.appendChild(el("p", "The hall shows this command and never runs it.", "muted"));
+    addCommand(parent, "stage down " + stage.slug, "keep its takes, then remove the sandbox and its scratch clone");
   }
 }
 
@@ -505,21 +515,144 @@ function drawScoreboard(board) {
   }
   section.appendChild(el("h2", "Finished runs"));
   for (const row of board) {
-    const run = el("div", null, "run");
-    const head = el("div", null, "run-head");
-    head.appendChild(el("code", row.repository));
-    head.appendChild(el("span", (row.tokens_at_least ? "≥" : "") + shortCount(row.tokens) + " tokens", "muted"));
+    const run = el("button", null, "open-runs");
+    run.type = "button";
+    run.dataset.repository = row.repository;
+    run.setAttribute("aria-haspopup", "dialog");
+    run.setAttribute("aria-label", "Open the finished runs of " + row.repository);
+    run.addEventListener("click", () => openRuns(row.repository));
+    const head = el("span", null, "run-head");
+    const name = el("code", row.repository);
+    name.setAttribute("title", row.repository);
+    head.appendChild(name);
+    head.appendChild(el("span", tokenText(row.tokens, row.tokens_at_least), "muted run-tokens"));
     run.appendChild(head);
-    const bar = el("div", null, "bar");
+    const bar = el("span", null, "bar");
     for (const [part, value] of [["ok", row.succeeded], ["failed", row.failed]]) {
       const fill = el("span", null, part);
       fill.style.width = (row.runs ? (100 * value) / row.runs : 0) + "%";
       bar.appendChild(fill);
     }
     run.appendChild(bar);
-    run.appendChild(el("span", count(row.runs, "run") + " · " + row.succeeded + " succeeded · " + row.failed + " failed · " + row.stopped + " stopped", "muted"));
+    run.appendChild(el("span", outcomes(row), "muted"));
     section.appendChild(run);
   }
+}
+
+function tokenText(value, atLeast) {
+  return (atLeast ? "≥" : "") + shortCount(value) + " tokens";
+}
+
+function outcomes(row) {
+  return count(row.runs, "run") + " · " + row.succeeded + " succeeded · " + row.failed + " failed · " + row.stopped + " stopped";
+}
+
+function duration(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  if (hours) {
+    return hours + "h " + minutes + "m";
+  }
+  if (minutes) {
+    return whole % 60 ? minutes + "m " + (whole % 60) + "s" : minutes + "m";
+  }
+  return whole + "s";
+}
+
+function boardRow(repository) {
+  return ((latest && latest.scoreboard) || []).find((row) => row.repository === repository);
+}
+
+function runFacts(run) {
+  const activity = run.activity;
+  const counters = activity.counters || {};
+  const facts = ["stage " + run.stage, activity.provider];
+  if (activity.round) {
+    facts.push("round " + activity.round.current + (activity.round.max ? "/" + activity.round.max : ""));
+  }
+  if (counters.tokens) {
+    facts.push(tokenText(counters.tokens.value, counters.tokens.at_least));
+  }
+  if (counters.cost) {
+    facts.push((counters.cost.at_least ? "≥" : "") + Number(counters.cost.value).toFixed(2) + (counters.cost.currency ? " " + counters.cost.currency : ""));
+  }
+  if (counters.elapsed_seconds) {
+    facts.push((counters.elapsed_seconds.at_least ? "≥" : "") + duration(counters.elapsed_seconds.value));
+  }
+  return facts.join(" · ");
+}
+
+function addFinishedRun(list, run) {
+  const activity = run.activity;
+  const item = el("li", null, "finished");
+  const head = el("div", null, "finished-head");
+  head.appendChild(el("span", null, "dot " + stateClass(activity.status)));
+  head.appendChild(el("span", activity.title, "run-title"));
+  head.appendChild(el("span", stateText(activity.status, activity.raw_status), stateClass(activity.status)));
+  item.appendChild(head);
+  item.appendChild(el("p", runFacts(run)));
+  if (activity.reason) {
+    item.appendChild(el("p", activity.reason, "reason"));
+  }
+  if (activity.steps && activity.steps.length) {
+    const mark = (state) => (state === "done" ? "✓" : state === "active" ? "●" : "○");
+    item.appendChild(el("p", activity.steps.map((step) => step.name + " " + mark(step.state)).join("  "), "muted"));
+  }
+  const times = [];
+  if (activity.started_at) {
+    times.push("started " + activity.started_at);
+  }
+  if (activity.updated_at) {
+    times.push("updated " + activity.updated_at);
+  }
+  times.push("last seen " + run.last_seen_at);
+  item.appendChild(el("p", times.join(" · "), "muted"));
+  list.appendChild(item);
+}
+
+function drawRunsDialog() {
+  if (!runsRepository || !latest) {
+    return;
+  }
+  const body = document.getElementById("runs-body");
+  document.getElementById("runs-title").textContent = runsRepository;
+  document.getElementById("runs-link").textContent = "#runs=" + encodeURIComponent(runsRepository);
+  body.replaceChildren();
+  const row = boardRow(runsRepository);
+  if (!row) {
+    document.getElementById("runs-facts").textContent = "";
+    body.appendChild(el("p", "The hall keeps no finished runs for this repository now.", "muted"));
+    return;
+  }
+  document.getElementById("runs-facts").textContent = outcomes(row) + " · " + tokenText(row.tokens, row.tokens_at_least);
+  const list = el("ol", null, "finished-list");
+  for (const run of row.finished || []) {
+    addFinishedRun(list, run);
+  }
+  body.appendChild(list);
+}
+
+function openRuns(repository) {
+  runsRepository = repository;
+  drawRunsDialog();
+  const dialog = document.getElementById("runs-dialog");
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  history.replaceState(null, "", "#runs=" + encodeURIComponent(repository));
+}
+
+function restingSummary(resting) {
+  const states = {};
+  for (const stage of resting) {
+    states[stage.state] = (states[stage.state] || 0) + 1;
+  }
+  const rank = (state) => (restingOrder.includes(state) ? restingOrder.indexOf(state) : restingOrder.length);
+  const parts = Object.keys(states)
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map((state) => states[state] + " " + words(state));
+  return [resting.length + " not running"].concat(parts).join(" · ");
 }
 
 function showStatus(view) {
@@ -559,7 +692,14 @@ function render(view) {
     }
     pendingGraph = "";
   }
+  if (pendingRuns) {
+    if (boardRow(pendingRuns)) {
+      openRuns(pendingRuns);
+    }
+    pendingRuns = "";
+  }
   drawDialog();
+  drawRunsDialog();
   const rows = document.getElementById("rows");
   rows.replaceChildren();
   if (!view.stages.length) {
@@ -568,16 +708,20 @@ function render(view) {
   }
   const resting = [];
   for (const stage of view.stages) {
-    if (stage.state !== "running" && stage.attention.length === 0 && !stage.remembered) {
-      resting.push(stage);
-    } else {
+    if (isLive(stage) || stage.attention.length) {
       addStage(rows, stage);
+    } else {
+      resting.push(stage);
     }
+  }
+  if (linkedOpen.size) {
+    showResting = showResting || resting.some((stage) => linkedOpen.has(stage.slug));
+    linkedOpen.clear();
   }
   if (resting.length) {
     const fold = el("div", null, "resting");
-    fold.appendChild(el("span", resting.length + " not running: " + resting.map((stage) => stage.slug).join(", ")));
-    const button = el("button", showResting ? "Hide" : "Show");
+    fold.appendChild(el("span", restingSummary(resting)));
+    const button = el("button", showResting ? "Hide" : "Show", "fold-toggle");
     button.type = "button";
     button.setAttribute("aria-expanded", showResting ? "true" : "false");
     button.addEventListener("click", () => {
@@ -620,9 +764,11 @@ async function poll() {
 function readStart() {
   const start = new URLSearchParams(location.hash.slice(1));
   pendingGraph = start.get("graph") || "";
+  pendingRuns = start.get("runs") || "";
   for (const slug of (start.get("open") || "").split(",")) {
     if (slug) {
       expanded.add(slug);
+      linkedOpen.add(slug);
     }
   }
 }
@@ -674,6 +820,15 @@ document.getElementById("graph-close").addEventListener("click", () => {
 
 document.getElementById("graph-dialog").addEventListener("close", () => {
   graphSlug = "";
+  history.replaceState(null, "", location.pathname + location.search);
+});
+
+document.getElementById("runs-close").addEventListener("click", () => {
+  document.getElementById("runs-dialog").close();
+});
+
+document.getElementById("runs-dialog").addEventListener("close", () => {
+  runsRepository = "";
   history.replaceState(null, "", location.pathname + location.search);
 });
 

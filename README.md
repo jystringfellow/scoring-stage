@@ -238,12 +238,14 @@ Ctrl-C stops it at once, even while sbx is slow to answer, and a second Ctrl-C e
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hall-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/hall-light.png">
-  <img alt="The hall: four numbers across the top, one collapsed panel per stage with its current steps and a Graph button, the guide to the commands, and finished runs by repository" src="docs/images/hall-dark.png">
+  <img alt="The hall: four numbers across the top, one collapsed panel per running stage with its current steps and a Graph button, the stages that are not running folded into one closed line that counts them, the guide to the commands, and finished runs by repository" src="docs/images/hall-dark.png">
 </picture>
 
 ![A stage's panel opened: its run, groups and members, the stage attach command for each CAO terminal, and the commands to run from your own terminal, each with a Copy button](docs/images/hall-open.png)
 
 ![The stage's graph in its dialog, open on the reviewer that waits for an answer, with its last terminal lines and the commands to attach to it](docs/images/hall-graph.png)
+
+![A repository's finished runs in their dialog, newest first: a failed run with its reason, rounds, tokens, time taken and steps, then succeeded runs with the stage that ran each](docs/images/hall-runs.png)
 
 These show the page drawing example stages, so their names, terminal lines and counts are made up. The overview
 follows your GitHub theme; the hall itself is dark unless your config or its Light button says otherwise.
@@ -254,7 +256,11 @@ follows your GitHub theme; the hall itself is dark unless your config or its Lig
   open running stage also lists commands to run from your own terminal, such as `stage shell` and `stage ship`,
   each with a Copy button; the page shows them and never runs them. Stages that need attention come first and are
   outlined: a waiting member or session, a `failed` or `blocked` activity, a read or provider error, or a disk at
-  90% or more. Stages that are not running fold into one line. A stage's detail names sbx's global secrets in a
+  90% or more. Every other stage that is not running, stopped or `gone`, last read or never read, folds into one
+  closed line that counts them by state, such as "15 not running · 3 stopped · 12 gone"; Show opens it, and a link
+  that opens one of them opens the fold. An open stopped stage offers `stage down`, which keeps its takes and removes
+  it, and nothing that would start it; a `gone` stage offers nothing and says when the hall forgets it. The hall has
+  no button that stops or removes a stage. A stage's detail names sbx's global secrets in a
   plain line; they apply to every stage, so they do not mark one as needing attention. Beside the stages are a short
   guide to the commands, which can be hidden and stays hidden in that browser, and the finished runs by repository.
   With no stages yet, the page says how to start one.
@@ -279,7 +285,11 @@ follows your GitHub theme; the hall itself is dark unless your config or its Lig
 - **Finished runs:** every activity a stage reports as `succeeded`, `failed` or `stopped` is kept with that view, up
   to 64 per stage and for as long as `keep`, and the page sums them by repository above the stages: runs, each
   outcome, and tokens, marked `≥` when a count was a lower bound or unknown. A run stays counted after its provider
-  stops reporting it, after its stage is gone and after the hall restarts.
+  stops reporting it, after its stage is gone and after the hall restarts. A long repository name is shortened, with
+  the whole name on hover. Clicking a repository opens its runs in a dialog, newest first: each run's title, outcome
+  and the provider's own word for it, the stage that ran it, the provider, its round, tokens, cost and time taken
+  where the provider reported them, its reason, its steps, and when it started, was last updated and was last seen.
+  A link can open it, as in `<url>#runs=acme%2Fweb`, and Esc or Close closes it.
 - **The graph:** each stage's Graph button opens that stage in a dialog, drawn as a tree from the stage to its
   activities, their groups and their members, and the sessions no activity claims, with a state dot on each, the
   active step on each activity and the agent on each member. A tree wider than the dialog scrolls sideways, and in a
