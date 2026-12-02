@@ -31,23 +31,33 @@ type pageDialog struct {
 	Link   string   `json:"link"`
 }
 
+type pageRunsDialog struct {
+	Open   bool     `json:"open"`
+	Title  string   `json:"title"`
+	Facts  string   `json:"facts"`
+	Titles []string `json:"titles"`
+	Text   string   `json:"text"`
+}
+
 type pageResult struct {
-	Status      string            `json:"status"`
-	Code        []string          `json:"code"`
-	Theme       string            `json:"theme"`
-	Stored      map[string]string `json:"stored"`
-	ModeLabel   string            `json:"mode_label"`
-	Tiles       [][]string        `json:"tiles"`
-	RowsText    string            `json:"rows_text"`
-	Scoreboard  string            `json:"scoreboard_text"`
-	Activities  []string          `json:"activities"`
-	OpenDetails int               `json:"open_details"`
-	Copied      []string          `json:"copied"`
-	GuideHidden bool              `json:"guide_hidden"`
-	GuideLabel  string            `json:"guide_label"`
-	Where       string            `json:"where"`
-	Hash        string            `json:"hash"`
-	Dialog      pageDialog        `json:"dialog"`
+	RunsDialog       pageRunsDialog    `json:"runs_dialog"`
+	ScoreboardTitles []string          `json:"scoreboard_titles"`
+	Status           string            `json:"status"`
+	Code             []string          `json:"code"`
+	Theme            string            `json:"theme"`
+	Stored           map[string]string `json:"stored"`
+	ModeLabel        string            `json:"mode_label"`
+	Tiles            [][]string        `json:"tiles"`
+	RowsText         string            `json:"rows_text"`
+	Scoreboard       string            `json:"scoreboard_text"`
+	Activities       []string          `json:"activities"`
+	OpenDetails      int               `json:"open_details"`
+	Copied           []string          `json:"copied"`
+	GuideHidden      bool              `json:"guide_hidden"`
+	GuideLabel       string            `json:"guide_label"`
+	Where            string            `json:"where"`
+	Hash             string            `json:"hash"`
+	Dialog           pageDialog        `json:"dialog"`
 }
 
 func showPage(t *testing.T, scenario pageScenario) pageResult {
@@ -210,12 +220,137 @@ func TestAnExpandedRunningStageShowsHowToAttachToEachCAOTerminal(t *testing.T) {
 	}
 }
 
-func TestAStoppedStageShowsNoAttachCommand(t *testing.T) {
+func TestAStoppedStageOffersOnlyStageDown(t *testing.T) {
 	stopped := pageStage("fix", 0)
 	stopped.State = "stopped"
 	page := showPage(t, pageScenario{Hash: "open=fix", View: pageView(stopped)})
+	if want := []string{"stage down fix"}; !slices.Equal(page.Code, want) {
+		t.Errorf("commands %q on a stopped stage, want only %q: attach, shell and ship would start it", page.Code, want)
+	}
+}
+
+func TestAGoneStageOffersNoCommandAndSaysWhenTheHallForgetsIt(t *testing.T) {
+	view := pageView(goneStage("past"))
+	page := showPage(t, pageScenario{Hash: "open=past", View: view})
 	if len(page.Code) != 0 {
-		t.Errorf("commands %q on a stopped stage", page.Code)
+		t.Errorf("commands %q on a gone stage", page.Code)
+	}
+	if !strings.Contains(page.RowsText, "[hall] keep") {
+		t.Errorf("page says %q, want when the hall forgets a gone stage", page.RowsText)
+	}
+}
+
+func goneStage(slug string) stageRecord {
+	record := stoppedStage(slug)
+	record.State = "gone"
+	return record
+}
+
+func remember(view hallView, slugs ...string) hallView {
+	for i := range view.Stages {
+		if slices.Contains(slugs, view.Stages[i].Slug) {
+			view.Stages[i].Remembered = "2026-11-20T11:00:00Z"
+		}
+	}
+	return view
+}
+
+func TestStagesThatAreNotRunningFoldIntoOneClosedLineThatCountsThem(t *testing.T) {
+	view := remember(pageView(pageStage("fix", 0), stoppedStage("quiet-one"), stoppedStage("seen-stopping"), goneStage("long-gone")), "seen-stopping", "long-gone")
+	page := showPage(t, pageScenario{View: view})
+	if !strings.Contains(page.RowsText, "fix") {
+		t.Errorf("rows %q lack the running stage", page.RowsText)
+	}
+	for _, slug := range []string{"quiet-one", "seen-stopping", "long-gone"} {
+		if strings.Contains(page.RowsText, slug) {
+			t.Errorf("rows %q show %s before the fold is opened", page.RowsText, slug)
+		}
+	}
+	if !strings.Contains(page.RowsText, "3 not running · 2 stopped · 1 gone") {
+		t.Errorf("rows %q, want the fold to count what it holds", page.RowsText)
+	}
+	page = showPage(t, pageScenario{Clicks: []string{"fold"}, View: view})
+	for _, slug := range []string{"quiet-one", "seen-stopping", "long-gone"} {
+		if !strings.Contains(page.RowsText, slug) {
+			t.Errorf("rows %q lack %s once the fold is opened", page.RowsText, slug)
+		}
+	}
+	page = showPage(t, pageScenario{Clicks: []string{"fold", "fold"}, View: view})
+	if strings.Contains(page.RowsText, "long-gone") {
+		t.Errorf("rows %q still show long-gone after the fold is closed again", page.RowsText)
+	}
+}
+
+func TestALinkThatOpensAStageInTheFoldOpensTheFold(t *testing.T) {
+	view := remember(pageView(pageStage("fix", 0), goneStage("long-gone")), "long-gone")
+	page := showPage(t, pageScenario{Hash: "open=long-gone", View: view})
+	if page.OpenDetails != 1 || !strings.Contains(page.RowsText, "long-gone") {
+		t.Errorf("open details %d, rows %q; want long-gone shown open", page.OpenDetails, page.RowsText)
+	}
+}
+
+func finishedRunsView() hallView {
+	view := pageView()
+	view.Scoreboard = []scoreRow{{
+		Repository: "acme/a-repository-with-a-long-name", Runs: 2, Succeeded: 1, Failed: 1, Tokens: 1412000, TokensAtLeast: true,
+		Finished: []finishedRun{
+			{Stage: "fix", LastSeenAt: "2026-11-20T11:30:00Z", Activity: activityRecord{
+				Provider: "loop", ID: "b", Title: "Retry the flaky upload", Status: "failed", RawStatus: "crashed", Reason: "the tests timed out",
+				Round: &activityRound{Current: 3}, StartedAt: "2026-11-20T10:00:00Z", UpdatedAt: "2026-11-20T11:29:00Z",
+				Counters: &activityCounters{Tokens: &counter{Value: 412000, AtLeast: true}, ElapsedSeconds: &counter{Value: 5340}},
+			}},
+			{Stage: "docs", LastSeenAt: "2026-11-20T09:00:00Z", Activity: activityRecord{
+				Provider: "loop", ID: "a", Title: "Fix the login redirect", Status: "succeeded",
+				Steps:    []activityStep{{Name: "plan", State: "done"}, {Name: "review", State: "done"}},
+				Counters: &activityCounters{Tokens: &counter{Value: 1000000}, Cost: &counter{Value: 3.5, Currency: "USD"}},
+			}},
+		},
+	}}
+	return view
+}
+
+func TestAFinishedRunsRowOpensItsRunsInADialogNewestFirst(t *testing.T) {
+	page := showPage(t, pageScenario{Clicks: []string{"runs acme/a-repository-with-a-long-name"}, View: finishedRunsView()})
+	runs := page.RunsDialog
+	if !runs.Open || runs.Title != "acme/a-repository-with-a-long-name" || page.Hash != "#runs=acme%2Fa-repository-with-a-long-name" {
+		t.Fatalf("runs dialog %+v, hash %q; want it open on the repository and linked", runs, page.Hash)
+	}
+	if runs.Facts != "2 runs · 1 succeeded · 1 failed · 0 stopped · ≥1.4M tokens" {
+		t.Errorf("facts %q", runs.Facts)
+	}
+	if !slices.Equal(runs.Titles, []string{"Retry the flaky upload", "Fix the login redirect"}) {
+		t.Errorf("runs %q, want the newest first", runs.Titles)
+	}
+	for _, want := range []string{"failed (crashed)", "the tests timed out", "fix", "loop", "round 3", "≥412k tokens", "1h 29m",
+		"started 2026-11-20T10:00:00Z", "updated 2026-11-20T11:29:00Z", "last seen 2026-11-20T11:30:00Z",
+		"succeeded", "stage docs", "1.0M tokens", "3.50 USD", "plan ✓", "review ✓"} {
+		if !strings.Contains(runs.Text, want) {
+			t.Errorf("runs dialog says %q, want %q", runs.Text, want)
+		}
+	}
+}
+
+func TestClosingTheRunsDialogClearsItsLinkAndALinkOpensIt(t *testing.T) {
+	for _, closing := range []string{"close-runs", "escape-runs"} {
+		page := showPage(t, pageScenario{Clicks: []string{"runs acme/a-repository-with-a-long-name", closing}, View: finishedRunsView()})
+		if page.RunsDialog.Open || page.Hash != "" {
+			t.Errorf("%s: open %v, hash %q", closing, page.RunsDialog.Open, page.Hash)
+		}
+	}
+	page := showPage(t, pageScenario{Hash: "runs=acme%2Fa-repository-with-a-long-name", View: finishedRunsView()})
+	if !page.RunsDialog.Open || page.RunsDialog.Title != "acme/a-repository-with-a-long-name" {
+		t.Errorf("runs dialog %+v from a link", page.RunsDialog)
+	}
+	page = showPage(t, pageScenario{Hash: "runs=acme%2Fnone", View: finishedRunsView()})
+	if page.RunsDialog.Open {
+		t.Errorf("a link to a repository with no finished runs opened %+v", page.RunsDialog)
+	}
+}
+
+func TestAFinishedRunsRowShowsTheWholeRepositoryNameOnHover(t *testing.T) {
+	page := showPage(t, pageScenario{View: finishedRunsView()})
+	if !slices.Contains(page.ScoreboardTitles, "acme/a-repository-with-a-long-name") {
+		t.Errorf("titles %q, want the full name for a name the row shortens", page.ScoreboardTitles)
 	}
 }
 

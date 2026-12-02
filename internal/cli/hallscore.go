@@ -12,13 +12,20 @@ const maxFinishedActivities = 64
 var finishedStatuses = []string{"succeeded", "failed", "stopped"}
 
 type scoreRow struct {
-	Repository    string  `json:"repository"`
-	Runs          int     `json:"runs"`
-	Succeeded     int     `json:"succeeded"`
-	Failed        int     `json:"failed"`
-	Stopped       int     `json:"stopped"`
-	Tokens        float64 `json:"tokens"`
-	TokensAtLeast bool    `json:"tokens_at_least"`
+	Repository    string        `json:"repository"`
+	Runs          int           `json:"runs"`
+	Succeeded     int           `json:"succeeded"`
+	Failed        int           `json:"failed"`
+	Stopped       int           `json:"stopped"`
+	Tokens        float64       `json:"tokens"`
+	TokensAtLeast bool          `json:"tokens_at_least"`
+	Finished      []finishedRun `json:"finished"`
+}
+
+type finishedRun struct {
+	Stage      string         `json:"stage"`
+	LastSeenAt string         `json:"last_seen_at"`
+	Activity   activityRecord `json:"activity"`
 }
 
 func keepFinished(kept []earlierActivity, reading stageReading, keep time.Duration, now time.Time) []earlierActivity {
@@ -70,12 +77,26 @@ func scoreboard(stages []hallStage, finished map[string][]earlierActivity) []sco
 			} else {
 				row.TokensAtLeast = true
 			}
+			shown := run.Activity
+			shown.Groups, shown.CAOPort = nil, 0
+			row.Finished = append(row.Finished, finishedRun{Stage: stage.Slug, LastSeenAt: run.LastSeenAt, Activity: shown})
 		}
 	}
 	board := []scoreRow{}
 	for _, row := range rows {
+		slices.SortFunc(row.Finished, newestFirst)
 		board = append(board, *row)
 	}
 	sort.Slice(board, func(i, j int) bool { return strings.Compare(board[i].Repository, board[j].Repository) < 0 })
 	return board
+}
+
+func newestFirst(a, b finishedRun) int {
+	if order := strings.Compare(b.LastSeenAt, a.LastSeenAt); order != 0 {
+		return order
+	}
+	if order := strings.Compare(a.Stage, b.Stage); order != 0 {
+		return order
+	}
+	return strings.Compare(a.Activity.Provider+" "+a.Activity.ID, b.Activity.Provider+" "+b.Activity.ID)
 }

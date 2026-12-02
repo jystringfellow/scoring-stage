@@ -88,13 +88,14 @@ class FakeElement {
 }
 
 const byID = {};
-for (const id of ["status", "tiles", "where", "rows", "scoreboard", "guide", "graph-title", "graph-facts", "graph-body", "graph-link"]) {
+for (const id of ["status", "tiles", "where", "rows", "scoreboard", "guide", "graph-title", "graph-facts", "graph-body", "graph-link", "runs-title", "runs-facts", "runs-body", "runs-link"]) {
   byID[id] = new FakeElement("section");
 }
-for (const id of ["guide-toggle", "mode", "graph-close"]) {
+for (const id of ["guide-toggle", "mode", "graph-close", "runs-close"]) {
   byID[id] = new FakeElement("button");
 }
 byID["graph-dialog"] = new FakeElement("dialog");
+byID["runs-dialog"] = new FakeElement("dialog");
 const root = new FakeElement("html");
 const copied = [];
 const stored = Object.assign({}, scenario.stored || {});
@@ -149,6 +150,14 @@ function act(action) {
     byID["graph-close"].click();
   } else if (verb === "escape") {
     byID["graph-dialog"].close();
+  } else if (verb === "close-runs") {
+    byID["runs-close"].click();
+  } else if (verb === "escape-runs") {
+    byID["runs-dialog"].close();
+  } else if (verb === "fold") {
+    byID.rows.all("button").find((button) => button.className === "fold-toggle").click();
+  } else if (verb === "runs") {
+    byID.scoreboard.all("button").find((button) => button.className === "open-runs" && button.dataset.repository === argument).click();
   } else if (verb === "copy") {
     const lines = byID.rows.all("div").concat(byID["graph-body"].all("div"));
     const line = lines.find((part) => part.className === "command" && part.all("code").some((code) => code.textContent === argument));
@@ -168,7 +177,16 @@ setImmediate(() => {
   }
   const body = byID["graph-body"];
   const picked = body.all("button").find((button) => button.getAttribute("aria-pressed") === "true");
+  const runsBody = byID["runs-body"];
   process.stdout.write(JSON.stringify({
+    runs_dialog: {
+      open: byID["runs-dialog"].open,
+      title: byID["runs-title"].textContent,
+      facts: byID["runs-facts"].textContent,
+      titles: runsBody.all("span").filter((span) => span.className === "run-title").map((span) => span.textContent),
+      text: runsBody.textContent,
+    },
+    scoreboard_titles: byID.scoreboard.all("code").map((code) => code.getAttribute("title") || ""),
     status: byID.status.textContent,
     code: byID.rows.all("code").map((code) => code.textContent),
     theme: root.getAttribute("data-theme") || "",
