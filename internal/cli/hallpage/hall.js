@@ -554,7 +554,10 @@ function duration(seconds) {
   if (hours) {
     return hours + "h " + minutes + "m";
   }
-  return minutes ? minutes + "m " + (whole % 60) + "s" : whole + "s";
+  if (minutes) {
+    return whole % 60 ? minutes + "m " + (whole % 60) + "s" : minutes + "m";
+  }
+  return whole + "s";
 }
 
 function boardRow(repository) {

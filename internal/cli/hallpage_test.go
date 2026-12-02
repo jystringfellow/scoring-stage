@@ -302,7 +302,7 @@ func finishedRunsView() hallView {
 			{Stage: "docs", LastSeenAt: "2026-11-20T09:00:00Z", Activity: activityRecord{
 				Provider: "loop", ID: "a", Title: "Fix the login redirect", Status: "succeeded",
 				Steps:    []activityStep{{Name: "plan", State: "done"}, {Name: "review", State: "done"}},
-				Counters: &activityCounters{Tokens: &counter{Value: 1000000}, Cost: &counter{Value: 3.5, Currency: "USD"}},
+				Counters: &activityCounters{Tokens: &counter{Value: 1000000}, Cost: &counter{Value: 3.5, Currency: "USD"}, ElapsedSeconds: &counter{Value: 1920}},
 			}},
 		},
 	}}
@@ -327,6 +327,9 @@ func TestAFinishedRunsRowOpensItsRunsInADialogNewestFirst(t *testing.T) {
 		if !strings.Contains(runs.Text, want) {
 			t.Errorf("runs dialog says %q, want %q", runs.Text, want)
 		}
+	}
+	if !strings.Contains(runs.Text, "3.50 USD · 32m") || strings.Contains(runs.Text, "32m 0s") {
+		t.Errorf("runs dialog says %q, want a whole number of minutes without 0s", runs.Text)
 	}
 }
 
