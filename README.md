@@ -203,7 +203,7 @@ carried over. sbx clones the scratch clone into the sandbox, so the sandbox star
 stage has no record of), its repository and base, its age, the fuller of its two disks, its agent sessions and how many
 times it was shipped. `--json` prints the same stages with their agents, sbx's created and last-used times (sbx
 moves last-used when a read ends and again when the sandbox stops, so it is not the last agent activity), both
-disks, every session with the last 40 lines of its terminal, their takes, ships and pull requests, and how many
+disks, every session with the last 200 lines of its terminal, their takes, ships and pull requests, and how many
 stage jobs are running.
 
 A session is a terminal of the [CAO](https://github.com/awslabs/cli-agent-orchestrator) server inside the stage,

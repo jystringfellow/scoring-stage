@@ -103,7 +103,7 @@ for port in $ports; do
 			window=$(field name)
 			tmux_session=$(field session_name)
 			[ -n "$window" ] && [ -n "$tmux_session" ] || continue
-			capture 16384 timeout -k 1 1 tmux capture-pane -p -J -S -40 -t "$tmux_session:$window"
+			capture 65536 timeout -k 1 1 tmux capture-pane -p -J -S -200 -t "$tmux_session:$window"
 			frame "tail $port $terminal" "$captured" "$status"
 		done
 	done

@@ -28,11 +28,11 @@ const (
 	stageReadLimit   = 1 << 20
 	stagesReadAtOnce = 4
 	apiPartLimit     = 256 << 10
-	tailPartLimit    = 16 << 10
+	tailPartLimit    = 64 << 10
 	diskPartLimit    = 64 << 10
-	tailLines        = 40
+	tailLines        = 200
 	tailLineRunes    = 300
-	jobTailBytes     = 16 << 10
+	jobTailBytes     = 64 << 10
 	caoServerFormat  = "127.0.0.1:%d"
 )
 

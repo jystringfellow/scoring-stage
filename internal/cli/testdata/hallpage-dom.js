@@ -18,6 +18,23 @@ class FakeElement {
     this.open = false;
     this.className = "";
     this.ownText = "";
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+  }
+
+  get clientHeight() {
+    if (this.tagName === "pre") {
+      return 100;
+    }
+    return 0;
+  }
+
+  get scrollHeight() {
+    if (this.tagName === "pre") {
+      const text = this.textContent;
+      return text ? text.split("\n").length * 20 : 0;
+    }
+    return 0;
   }
 
   set textContent(value) {
@@ -27,6 +44,14 @@ class FakeElement {
 
   get textContent() {
     return this.ownText + this.children.map((child) => child.textContent).join("");
+  }
+
+  get firstChild() {
+    return this.children[0] || null;
+  }
+
+  get lastChild() {
+    return this.children[this.children.length - 1] || null;
   }
 
   setAttribute(name, value) {
@@ -39,6 +64,14 @@ class FakeElement {
 
   appendChild(child) {
     this.children.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const at = this.children.indexOf(child);
+    if (at >= 0) {
+      this.children.splice(at, 1);
+    }
     return child;
   }
 
@@ -107,6 +140,10 @@ const storage = {
 };
 const location = { hash: scenario.hash ? "#" + scenario.hash : "", host: "127.0.0.1:7420", origin: "http://127.0.0.1:7420", pathname: "/token/", search: "" };
 
+const views = Array.isArray(scenario.views) && scenario.views.length ? scenario.views : [scenario.view];
+let viewIndex = 0;
+let nextPoll = null;
+
 const context = vm.createContext({
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
   document: {
@@ -128,8 +165,14 @@ const context = vm.createContext({
       },
     },
   },
-  fetch: async () => ({ ok: true, json: async () => scenario.view }),
-  setTimeout: () => {},
+  fetch: async () => {
+    const view = views[Math.min(viewIndex, views.length - 1)];
+    viewIndex += 1;
+    return { ok: true, json: async () => view };
+  },
+  setTimeout: (fn) => {
+    nextPoll = fn;
+  },
   URLSearchParams,
   localStorage: storage,
   getComputedStyle: (element) => ({
@@ -139,7 +182,15 @@ const context = vm.createContext({
 
 vm.runInContext(fs.readFileSync(pagePath, "utf8"), context, { filename: pagePath });
 
-function act(action) {
+let rememberedTerminal = null;
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function act(action) {
   const [verb, ...rest] = action.split(" ");
   const argument = rest.join(" ");
   if (verb === "mode") {
@@ -166,17 +217,36 @@ function act(action) {
     byID.rows.all("button").find((button) => button.className === "open-graph" && button.dataset.slug === argument).click();
   } else if (verb === "agent") {
     byID["graph-body"].all("button").find((button) => button.dataset.label === argument).click();
+  } else if (verb === "remember-terminal") {
+    rememberedTerminal = byID["graph-body"].all("pre")[0] || null;
+  } else if (verb === "scroll-terminal") {
+    const pre = byID["graph-body"].all("pre")[0];
+    pre.scrollTop = Number(argument);
+    pre.fire("scroll");
+  } else if (verb === "follow") {
+    const button = byID["graph-body"].all("button").find((item) => item.className.split(" ").includes("follow-toggle"));
+    button.click();
+  } else if (verb === "poll") {
+    if (nextPoll) {
+      const run = nextPoll;
+      nextPoll = null;
+      run();
+      await flushMicrotasks();
+    }
   } else {
     throw new Error("unknown action " + action);
   }
 }
 
-setImmediate(() => {
+(async () => {
+  await flushMicrotasks();
   for (const action of scenario.clicks || []) {
-    act(action);
+    await act(action);
   }
   const body = byID["graph-body"];
-  const picked = body.all("button").find((button) => button.getAttribute("aria-pressed") === "true");
+  const picked = body.all("button").find((button) => button.className.split(" ").includes("node") && button.getAttribute("aria-pressed") === "true");
+  const terminal = body.all("pre")[0] || null;
+  const followButton = body.all("button").find((button) => button.className.split(" ").includes("follow-toggle")) || null;
   const runsBody = byID["runs-body"];
   process.stdout.write(JSON.stringify({
     runs_dialog: {
@@ -212,6 +282,11 @@ setImmediate(() => {
       tail: body.all("pre").map((pre) => pre.textContent).join("\n"),
       text: body.textContent,
       link: byID["graph-link"].textContent,
+      scroll_top: terminal ? terminal.scrollTop : -1,
+      scroll_height: terminal ? terminal.scrollHeight : 0,
+      same_terminal: Boolean(rememberedTerminal && terminal === rememberedTerminal),
+      following: followButton ? followButton.getAttribute("aria-pressed") === "true" : false,
+      follow_label: followButton ? followButton.textContent : "",
     },
   }));
-});
+})();

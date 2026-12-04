@@ -1,8 +1,13 @@
 "use strict";
 
 const pollEvery = 2000;
+const maxTerminalLines = 1000;
+const maxTailTrim = 8;
+const followSlack = 16;
 const expanded = new Set();
 const openTails = new Set();
+const terminalLogs = new Map();
+const tailScroll = new Map();
 const graphPick = {};
 const linkedOpen = new Set();
 const restingOrder = ["stopped", "gone"];
@@ -16,6 +21,27 @@ let pendingRuns = "";
 let showResting = false;
 let latest = null;
 let drawnStages = "";
+const graphState = {
+  slug: "",
+  pickedId: "",
+  sessionKey: "",
+  treeKey: "",
+  headKey: "",
+  commandsKey: "",
+  following: true,
+  unread: 0,
+  renderedBase: 0,
+  renderedLines: [],
+  treeEl: null,
+  agentEl: null,
+  headEl: null,
+  barEl: null,
+  countEl: null,
+  followBtn: null,
+  termSlot: null,
+  preEl: null,
+  commandsEl: null,
+};
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -272,27 +298,146 @@ function addDetails(parent, stage) {
   }
 }
 
+function isAtBottom(element) {
+  return element.scrollHeight - element.scrollTop - element.clientHeight <= followSlack;
+}
+
+function sameLines(a, b) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function overlapLength(history, historyEnd, snapshot) {
+  const limit = Math.min(historyEnd, snapshot.length);
+  for (let len = limit; len >= 1; len--) {
+    let match = true;
+    let hasNonEmpty = false;
+    for (let i = 0; i < len; i++) {
+      const line = history[historyEnd - len + i];
+      if (line !== snapshot[i]) {
+        match = false;
+        break;
+      }
+      if (line !== "") {
+        hasNonEmpty = true;
+      }
+    }
+    if (match && hasNonEmpty) {
+      return len;
+    }
+  }
+  return 0;
+}
+
+function mergeTail(key, snapshot) {
+  const current = terminalLogs.get(key);
+  if (!snapshot || !snapshot.length) {
+    return current || null;
+  }
+  if (!current) {
+    const initial = snapshot.slice(-maxTerminalLines);
+    const entry = { base: 0, lines: initial, lastSnapshot: snapshot.slice() };
+    terminalLogs.set(key, entry);
+    return entry;
+  }
+  if (sameLines(current.lastSnapshot, snapshot)) {
+    return current;
+  }
+  const history = current.lines;
+  let bestTrim = -1;
+  let bestOverlap = 0;
+  const maxTrim = Math.min(maxTailTrim, Math.max(0, history.length - 1));
+  for (let trim = 0; trim <= maxTrim; trim++) {
+    const overlap = overlapLength(history, history.length - trim, snapshot);
+    const minNeeded = trim === 0 ? 1 : 2;
+    if (overlap >= minNeeded) {
+      bestTrim = trim;
+      bestOverlap = overlap;
+      break;
+    }
+  }
+  let nextBase = current.base;
+  let nextLines;
+  if (bestTrim >= 0) {
+    const kept = history.slice(0, history.length - bestTrim);
+    const added = snapshot.slice(bestOverlap);
+    const combined = kept.concat(added);
+    const dropFront = Math.max(0, combined.length - maxTerminalLines);
+    nextBase = current.base + dropFront;
+    nextLines = dropFront ? combined.slice(dropFront) : combined;
+  } else {
+    nextBase = current.base + history.length;
+    nextLines = snapshot.slice(-maxTerminalLines);
+  }
+  const entry = { base: nextBase, lines: nextLines, lastSnapshot: snapshot.slice() };
+  terminalLogs.set(key, entry);
+  return entry;
+}
+
+function syncTerminalLogs(view) {
+  const active = new Set();
+  for (const stage of view.stages || []) {
+    for (const session of (stage.sessions && stage.sessions.items) || []) {
+      const key = stage.slug + " " + session.source + " " + session.id;
+      active.add(key);
+      if (session.tail && session.tail.length) {
+        mergeTail(key, session.tail);
+      }
+    }
+  }
+  for (const key of terminalLogs.keys()) {
+    if (!active.has(key)) {
+      terminalLogs.delete(key);
+      tailScroll.delete(key);
+    }
+  }
+}
+
 function addTail(item, stage, session) {
-  if (!session || !session.tail || !session.tail.length) {
+  if (!session) {
     return;
   }
   const key = stage.slug + " " + session.source + " " + session.id;
+  const log = terminalLogs.get(key);
+  const tailLines = log && log.lines.length ? log.lines : session.tail;
+  if (!tailLines || !tailLines.length) {
+    return;
+  }
   const tail = el("details", null, "tail");
   tail.open = openTails.has(key);
-  tail.appendChild(el("summary", "terminal, last " + session.tail.length + (session.tail.length === 1 ? " line" : " lines")));
-  const lines = el("pre", session.tail.join("\n"));
+  tail.appendChild(el("summary", "terminal, last " + tailLines.length + (tailLines.length === 1 ? " line" : " lines")));
+  const lines = el("pre", tailLines.join("\n"));
   tail.appendChild(lines);
-  const showLatest = () => {
-    lines.scrollTop = lines.scrollHeight;
+  const saved = tailScroll.get(key) || { following: true, scrollTop: 0 };
+  const restoreScroll = () => {
+    if (saved.following) {
+      lines.scrollTop = lines.scrollHeight;
+    } else {
+      lines.scrollTop = saved.scrollTop;
+    }
   };
+  lines.addEventListener("scroll", () => {
+    saved.following = isAtBottom(lines);
+    saved.scrollTop = lines.scrollTop;
+    tailScroll.set(key, saved);
+  });
   tail.addEventListener("toggle", () => {
     if (tail.open === openTails.has(key)) {
-      showLatest();
+      restoreScroll();
       return;
     }
     if (tail.open) {
       openTails.add(key);
-      showLatest();
+      saved.following = true;
+      tailScroll.set(key, saved);
+      restoreScroll();
     } else {
       openTails.delete(key);
     }
@@ -436,37 +581,270 @@ function graphBranch(stage, nodes, children, id, picked) {
   return branch;
 }
 
-function agentPanel(stage, node) {
-  const panel = el("div", null, "agent");
-  if (!node) {
-    panel.appendChild(el("p", "No agents read in this stage yet.", "muted"));
-    return panel;
+function resetGraphState() {
+  graphState.slug = "";
+  graphState.pickedId = "";
+  graphState.sessionKey = "";
+  graphState.treeKey = "";
+  graphState.headKey = "";
+  graphState.commandsKey = "";
+  graphState.following = true;
+  graphState.unread = 0;
+  graphState.renderedBase = 0;
+  graphState.renderedLines = [];
+  graphState.treeEl = null;
+  graphState.agentEl = null;
+  graphState.headEl = null;
+  graphState.barEl = null;
+  graphState.countEl = null;
+  graphState.followBtn = null;
+  graphState.termSlot = null;
+  graphState.preEl = null;
+  graphState.commandsEl = null;
+}
+
+function lineNode(line, first) {
+  return el("span", first ? line : "\n" + line);
+}
+
+function renderAllLines(pre, lines) {
+  pre.replaceChildren();
+  for (let i = 0; i < lines.length; i++) {
+    pre.appendChild(lineNode(lines[i], i === 0));
   }
+}
+
+function patchTerminalElement(pre, log, follow) {
+  const prevBase = graphState.renderedBase;
+  const prevLines = graphState.renderedLines;
+  const nextBase = log.base;
+  const nextLines = log.lines;
+  if (prevBase === nextBase && sameLines(prevLines, nextLines)) {
+    return { changed: false, added: 0 };
+  }
+  const prevEnd = prevBase + prevLines.length;
+  const nextEnd = nextBase + nextLines.length;
+  const added = Math.max(0, nextEnd - prevEnd);
+  if (prevLines.length > 0 && nextBase >= prevBase && nextBase <= prevEnd) {
+    const dropFront = nextBase - prevBase;
+    if (dropFront > 0) {
+      const beforeHeight = pre.scrollHeight;
+      for (let i = 0; i < dropFront && pre.firstChild; i++) {
+        pre.removeChild(pre.firstChild);
+      }
+      if (pre.firstChild && pre.firstChild.textContent.startsWith("\n")) {
+        pre.firstChild.textContent = pre.firstChild.textContent.slice(1);
+      }
+      if (!follow) {
+        const removedHeight = beforeHeight - pre.scrollHeight;
+        pre.scrollTop = Math.max(0, pre.scrollTop - removedHeight);
+      }
+    }
+    const remaining = prevLines.slice(dropFront);
+    let common = 0;
+    const sharedLimit = Math.min(remaining.length, nextLines.length);
+    while (common < sharedLimit && remaining[common] === nextLines[common]) {
+      common += 1;
+    }
+    for (let i = remaining.length - 1; i >= common; i--) {
+      if (pre.lastChild) {
+        pre.removeChild(pre.lastChild);
+      }
+    }
+    for (let i = common; i < nextLines.length; i++) {
+      pre.appendChild(lineNode(nextLines[i], i === 0));
+    }
+  } else {
+    renderAllLines(pre, nextLines);
+  }
+  graphState.renderedBase = nextBase;
+  graphState.renderedLines = nextLines.slice();
+  return { changed: true, added: added };
+}
+
+function updateFollowBar() {
+  if (!graphState.barEl || !graphState.followBtn || !graphState.countEl) {
+    return;
+  }
+  const total = graphState.renderedLines.length;
+  graphState.countEl.textContent = count(total, "line");
+  graphState.followBtn.setAttribute("aria-pressed", graphState.following ? "true" : "false");
+  if (graphState.following) {
+    graphState.followBtn.textContent = "Following";
+    graphState.followBtn.className = "follow-toggle following";
+  } else if (graphState.unread > 0) {
+    graphState.followBtn.textContent = graphState.unread + " new · Jump to latest";
+    graphState.followBtn.className = "follow-toggle has-new";
+  } else {
+    graphState.followBtn.textContent = "Paused · Jump to latest";
+    graphState.followBtn.className = "follow-toggle";
+  }
+}
+
+function onGraphTerminalScroll() {
+  if (!graphState.preEl) {
+    return;
+  }
+  const atBottom = isAtBottom(graphState.preEl);
+  if (atBottom !== graphState.following) {
+    graphState.following = atBottom;
+    if (atBottom) {
+      graphState.unread = 0;
+    }
+    updateFollowBar();
+  }
+}
+
+function onFollowButtonClick() {
+  if (!graphState.preEl) {
+    return;
+  }
+  if (graphState.following) {
+    graphState.following = false;
+    updateFollowBar();
+    return;
+  }
+  graphState.following = true;
+  graphState.unread = 0;
+  graphState.preEl.scrollTop = graphState.preEl.scrollHeight;
+  updateFollowBar();
+}
+
+function ensureAgentScaffold() {
+  if (graphState.headEl) {
+    return;
+  }
+  const panel = graphState.agentEl;
+  panel.replaceChildren();
+  const top = el("div", null, "agent-head");
   const head = el("h3");
-  head.appendChild(el("span", node.label + (node.detail ? " · " + node.detail : "")));
-  if (node.state) {
-    head.appendChild(el("span", " " + words(node.state), stateClass(node.state)));
-  }
-  panel.appendChild(head);
-  const [source, id] = (node.session || "").split(" ");
-  const session = node.session ? sessionOf(stage, { source: source, id: id }) : null;
-  if (session && session.tail && session.tail.length) {
-    panel.appendChild(el("pre", session.tail.join("\n"), "terminal"));
-  } else {
-    panel.appendChild(el("p", "No terminal lines read for it.", "muted"));
-  }
+  const bar = el("div", null, "terminal-bar");
+  bar.hidden = true;
+  const lineCount = el("span", "", "terminal-count muted");
+  const followBtn = el("button", "Following", "follow-toggle following");
+  followBtn.type = "button";
+  followBtn.setAttribute("aria-pressed", "true");
+  followBtn.addEventListener("click", onFollowButtonClick);
+  bar.appendChild(lineCount);
+  bar.appendChild(followBtn);
+  top.appendChild(head);
+  top.appendChild(bar);
+  const termSlot = el("div", null, "terminal-slot");
+  const commands = el("div", null, "agent-commands");
+  panel.appendChild(top);
+  panel.appendChild(termSlot);
+  panel.appendChild(commands);
+  graphState.headEl = head;
+  graphState.barEl = bar;
+  graphState.countEl = lineCount;
+  graphState.followBtn = followBtn;
+  graphState.termSlot = termSlot;
+  graphState.commandsEl = commands;
+  graphState.preEl = null;
+  graphState.headKey = "";
+  graphState.commandsKey = "";
+}
+
+function fillAgentCommands(container, stage, source, id) {
+  container.replaceChildren();
   if (!isLive(stage)) {
-    panel.appendChild(el("p", "This stage is not running, so there is nothing to attach to.", "muted"));
+    container.appendChild(el("p", "This stage is not running, so there is nothing to attach to.", "muted"));
   } else if (source === "cao") {
-    addCommand(panel, "stage attach " + stage.slug + " " + id, "answer it in its own terminal");
-    addCommand(panel, "stage attach " + stage.slug + " " + id + " --watch", "watch it without typing");
-    panel.appendChild(el("p", "Your tmux detach keys (Ctrl-b d by default) leave the agent running; Ctrl-C goes to the agent.", "muted"));
+    addCommand(container, "stage attach " + stage.slug + " " + id, "answer it in its own terminal");
+    addCommand(container, "stage attach " + stage.slug + " " + id + " --watch", "watch it without typing");
+    container.appendChild(el("p", "Your tmux detach keys (Ctrl-b d by default) leave the agent running; Ctrl-C goes to the agent.", "muted"));
   } else if (source === "job") {
-    addCommand(panel, "stage job output " + stage.slug + " " + id + " --follow", "follow the job from your terminal");
+    addCommand(container, "stage job output " + stage.slug + " " + id + " --follow", "follow the job from your terminal");
   } else {
-    panel.appendChild(el("p", "It has no session the hall can reach.", "muted"));
+    container.appendChild(el("p", "It has no session the hall can reach.", "muted"));
   }
-  return panel;
+}
+
+function updateAgentPanel(stage, node) {
+  const panel = graphState.agentEl;
+  if (!node) {
+    if (graphState.headEl || !panel.children.length) {
+      panel.replaceChildren(el("p", "No agents read in this stage yet.", "muted"));
+      graphState.headEl = null;
+      graphState.barEl = null;
+      graphState.countEl = null;
+      graphState.followBtn = null;
+      graphState.termSlot = null;
+      graphState.preEl = null;
+      graphState.commandsEl = null;
+      graphState.headKey = "";
+      graphState.commandsKey = "";
+      graphState.slug = stage.slug;
+      graphState.pickedId = "";
+      graphState.sessionKey = "";
+      graphState.renderedBase = 0;
+      graphState.renderedLines = [];
+    }
+    return;
+  }
+  ensureAgentScaffold();
+  const [source, id] = (node.session || "").split(" ");
+  const sessionKey = node.session ? stage.slug + " " + source + " " + id : "";
+  const switched = graphState.slug !== stage.slug || graphState.pickedId !== node.id || graphState.sessionKey !== sessionKey;
+  if (switched) {
+    graphState.slug = stage.slug;
+    graphState.pickedId = node.id;
+    graphState.sessionKey = sessionKey;
+    graphState.following = true;
+    graphState.unread = 0;
+    graphState.renderedBase = 0;
+    graphState.renderedLines = [];
+  }
+  const headKey = JSON.stringify([node.label, node.detail || "", node.state || ""]);
+  if (graphState.headKey !== headKey) {
+    graphState.headEl.replaceChildren();
+    graphState.headEl.appendChild(el("span", node.label + (node.detail ? " · " + node.detail : "")));
+    if (node.state) {
+      graphState.headEl.appendChild(el("span", " " + words(node.state), stateClass(node.state)));
+    }
+    graphState.headKey = headKey;
+  }
+  const log = sessionKey ? terminalLogs.get(sessionKey) : null;
+  const hasLines = Boolean(log && log.lines.length);
+  if (hasLines) {
+    if (!graphState.preEl) {
+      const pre = el("pre", null, "terminal");
+      pre.addEventListener("scroll", onGraphTerminalScroll);
+      graphState.termSlot.replaceChildren(pre);
+      graphState.preEl = pre;
+    }
+    graphState.barEl.hidden = false;
+    if (switched) {
+      renderAllLines(graphState.preEl, log.lines);
+      graphState.renderedBase = log.base;
+      graphState.renderedLines = log.lines.slice();
+      graphState.preEl.scrollTop = graphState.preEl.scrollHeight;
+    } else {
+      const result = patchTerminalElement(graphState.preEl, log, graphState.following);
+      if (result.changed) {
+        if (graphState.following) {
+          graphState.unread = 0;
+          graphState.preEl.scrollTop = graphState.preEl.scrollHeight;
+        } else {
+          graphState.unread += result.added;
+        }
+      }
+    }
+    updateFollowBar();
+  } else {
+    graphState.barEl.hidden = true;
+    if (graphState.preEl || !graphState.termSlot.children.length) {
+      graphState.termSlot.replaceChildren(el("p", "No terminal lines read for it.", "muted"));
+      graphState.preEl = null;
+      graphState.renderedBase = 0;
+      graphState.renderedLines = [];
+    }
+  }
+  const commandsKey = JSON.stringify([stage.slug, isLive(stage), source || "", id || ""]);
+  if (graphState.commandsKey !== commandsKey) {
+    fillAgentCommands(graphState.commandsEl, stage, source, id);
+    graphState.commandsKey = commandsKey;
+  }
 }
 
 function drawDialog() {
@@ -477,32 +855,44 @@ function drawDialog() {
   const stage = latest.stages.find((candidate) => candidate.slug === graphSlug);
   document.getElementById("graph-title").textContent = graphSlug;
   document.getElementById("graph-link").textContent = "#graph=" + graphSlug;
-  body.replaceChildren();
   if (!stage) {
+    resetGraphState();
     document.getElementById("graph-facts").textContent = "";
-    body.appendChild(el("p", "This stage is no longer listed.", "muted"));
+    body.replaceChildren(el("p", "This stage is no longer listed.", "muted"));
     return;
   }
   const repository = stage.repository ? stage.repository + (stage.base_branch ? "@" + stage.base_branch : "") : "";
   const freshness = isLive(stage) ? "live" : stage.remembered ? "last read " + stage.remembered + ", not live" : words(stage.state);
   document.getElementById("graph-facts").textContent = [repository, activityText(stage), freshness].filter(Boolean).join(" · ");
+  if (!graphState.treeEl || !graphState.agentEl) {
+    graphState.treeEl = el("div", null, "tree");
+    graphState.agentEl = el("div", null, "agent");
+    body.replaceChildren(graphState.treeEl, graphState.agentEl);
+  }
   const nodes = new Map(stage.graph.nodes.map((node) => [node.id, node]));
   const picked = pickedNode(stage);
-  const tree = el("div", null, "tree");
-  if (nodes.has("s")) {
-    tree.appendChild(graphBranch(stage, nodes, graphChildren(stage.graph), "s", picked));
+  const treeKey = JSON.stringify([stage.slug, stage.graph, picked ? picked.id : ""]);
+  if (graphState.treeKey !== treeKey) {
+    const left = graphState.treeEl.scrollLeft;
+    const top = graphState.treeEl.scrollTop;
+    graphState.treeEl.replaceChildren();
+    if (nodes.has("s")) {
+      graphState.treeEl.appendChild(graphBranch(stage, nodes, graphChildren(stage.graph), "s", picked));
+    }
+    graphState.treeEl.scrollLeft = left;
+    graphState.treeEl.scrollTop = top;
+    graphState.treeKey = treeKey;
   }
-  body.appendChild(tree);
-  body.appendChild(agentPanel(stage, picked));
+  updateAgentPanel(stage, picked);
 }
 
 function openGraph(slug) {
   graphSlug = slug;
-  drawDialog();
   const dialog = document.getElementById("graph-dialog");
   if (!dialog.open) {
     dialog.showModal();
   }
+  drawDialog();
   history.replaceState(null, "", "#graph=" + slug);
 }
 
@@ -682,6 +1072,7 @@ function render(view) {
     return;
   }
   latest = view;
+  syncTerminalLogs(view);
   showStatus(view);
   drawTiles(view);
   drawScoreboard(view.scoreboard || []);
@@ -820,6 +1211,7 @@ document.getElementById("graph-close").addEventListener("click", () => {
 
 document.getElementById("graph-dialog").addEventListener("close", () => {
   graphSlug = "";
+  resetGraphState();
   history.replaceState(null, "", location.pathname + location.search);
 });
 

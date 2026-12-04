@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,20 +16,26 @@ type pageScenario struct {
 	Hash        string            `json:"hash,omitempty"`
 	Clicks      []string          `json:"clicks,omitempty"`
 	View        hallView          `json:"view"`
+	Views       []hallView        `json:"views,omitempty"`
 	Stored      map[string]string `json:"stored,omitempty"`
 	DefaultMode string            `json:"default_mode,omitempty"`
 }
 
 type pageDialog struct {
-	Open   bool     `json:"open"`
-	Title  string   `json:"title"`
-	Facts  string   `json:"facts"`
-	Labels []string `json:"labels"`
-	Picked string   `json:"picked"`
-	Code   []string `json:"code"`
-	Tail   string   `json:"tail"`
-	Text   string   `json:"text"`
-	Link   string   `json:"link"`
+	Open         bool     `json:"open"`
+	Title        string   `json:"title"`
+	Facts        string   `json:"facts"`
+	Labels       []string `json:"labels"`
+	Picked       string   `json:"picked"`
+	Code         []string `json:"code"`
+	Tail         string   `json:"tail"`
+	Text         string   `json:"text"`
+	Link         string   `json:"link"`
+	ScrollTop    int      `json:"scroll_top"`
+	ScrollHeight int      `json:"scroll_height"`
+	SameTerminal bool     `json:"same_terminal"`
+	Following    bool     `json:"following"`
+	FollowLabel  string   `json:"follow_label"`
 }
 
 type pageRunsDialog struct {
@@ -466,5 +473,117 @@ func TestAStoppedStagesGraphOffersNothingToAttachTo(t *testing.T) {
 	page := showPage(t, pageScenario{Clicks: []string{"graph fix", "agent lead"}, View: pageView(stopped)})
 	if len(page.Dialog.Code) != 0 || !strings.Contains(page.Dialog.Text, "not running") {
 		t.Errorf("commands %q, text %q; want none, and that the stage is not running", page.Dialog.Code, page.Dialog.Text)
+	}
+}
+
+func numberedLines(from, to int) []string {
+	lines := make([]string, 0, to-from+1)
+	for i := from; i <= to; i++ {
+		lines = append(lines, fmt.Sprintf("line %03d", i))
+	}
+	return lines
+}
+
+func stageWithLeadTail(slug string, tail []string) stageRecord {
+	record := pageStage(slug, 1)
+	record.Activities[0].Groups[1].Members[1].State = "idle"
+	record.Sessions.Items[0].Tail = tail
+	return record
+}
+
+func TestTheGraphTerminalStartsAtTheBottomAndFollowsNewLinesAcrossPolls(t *testing.T) {
+	first := pageView(stageWithLeadTail("fix", numberedLines(1, 20)))
+	second := pageView(stageWithLeadTail("fix", numberedLines(6, 25)))
+	page := showPage(t, pageScenario{
+		Views:  []hallView{first, second},
+		Clicks: []string{"graph fix", "remember-terminal", "poll"},
+	})
+	if !page.Dialog.SameTerminal {
+		t.Errorf("poll replaced the terminal element instead of updating it in place")
+	}
+	if !page.Dialog.Following {
+		t.Errorf("terminal stopped following new output: label %q", page.Dialog.FollowLabel)
+	}
+	if page.Dialog.ScrollTop != page.Dialog.ScrollHeight || page.Dialog.ScrollHeight != 25*20 {
+		t.Errorf("scrollTop %d, scrollHeight %d; want pinned to bottom of 25 stitched lines", page.Dialog.ScrollTop, page.Dialog.ScrollHeight)
+	}
+	if got := strings.Split(page.Dialog.Tail, "\n"); !slices.Equal(got, numberedLines(1, 25)) {
+		t.Errorf("stitched tail has %d lines (%q..%q), want lines 1..25", len(got), got[0], got[len(got)-1])
+	}
+}
+
+func TestScrollingUpInTheGraphTerminalPausesFollowingAndKeepsPositionAcrossPolls(t *testing.T) {
+	first := pageView(stageWithLeadTail("fix", numberedLines(1, 20)))
+	second := pageView(stageWithLeadTail("fix", numberedLines(6, 25)))
+	second.Stages[0].Summary.Age = "2m"
+	page := showPage(t, pageScenario{
+		Views:  []hallView{first, second},
+		Clicks: []string{"graph fix", "remember-terminal", "scroll-terminal 40", "poll"},
+	})
+	if !page.Dialog.SameTerminal {
+		t.Errorf("poll replaced the terminal element while the user was scrolled up")
+	}
+	if page.Dialog.Following {
+		t.Errorf("scrolling up left following enabled")
+	}
+	if page.Dialog.ScrollTop != 40 {
+		t.Errorf("scrollTop jumped to %d, want 40", page.Dialog.ScrollTop)
+	}
+	if !strings.Contains(page.Dialog.FollowLabel, "5 new") {
+		t.Errorf("follow button says %q, want it to note 5 new lines", page.Dialog.FollowLabel)
+	}
+	resumed := showPage(t, pageScenario{
+		Views:  []hallView{first, second},
+		Clicks: []string{"graph fix", "scroll-terminal 40", "poll", "follow"},
+	})
+	if !resumed.Dialog.Following || resumed.Dialog.ScrollTop != resumed.Dialog.ScrollHeight {
+		t.Errorf("after clicking jump to latest: following %v, scrollTop %d/%d", resumed.Dialog.Following, resumed.Dialog.ScrollTop, resumed.Dialog.ScrollHeight)
+	}
+	scrolledBack := showPage(t, pageScenario{
+		Views:  []hallView{first, second},
+		Clicks: []string{"graph fix", "scroll-terminal 40", "poll", "scroll-terminal 400"},
+	})
+	if !scrolledBack.Dialog.Following || scrolledBack.Dialog.FollowLabel != "Following" {
+		t.Errorf("scrolling back to the bottom did not resume following: following %v, label %q", scrolledBack.Dialog.Following, scrolledBack.Dialog.FollowLabel)
+	}
+}
+
+func TestTheGraphTerminalStitchesOverlappingOutputWhenAStatusLineRedraws(t *testing.T) {
+	first := append(numberedLines(1, 10), "⠋ working 10s")
+	second := append(numberedLines(4, 10), "line 011", "line 012", "⠙ working 20s")
+	page := showPage(t, pageScenario{
+		Views:  []hallView{pageView(stageWithLeadTail("fix", first)), pageView(stageWithLeadTail("fix", second))},
+		Clicks: []string{"graph fix", "remember-terminal", "poll"},
+	})
+	want := append(numberedLines(1, 12), "⠙ working 20s")
+	if got := strings.Split(page.Dialog.Tail, "\n"); !slices.Equal(got, want) {
+		t.Errorf("tail %q, want %q", got, want)
+	}
+	if !page.Dialog.SameTerminal {
+		t.Errorf("redrawing a status line replaced the terminal element")
+	}
+}
+
+func TestTheGraphTerminalHistoryIsBoundedAndSwitchingAgentsResumesFollowing(t *testing.T) {
+	var views []hallView
+	for step := 0; step < 8; step++ {
+		start := step*150 + 1
+		views = append(views, pageView(stageWithLeadTail("fix", numberedLines(start, start+199))))
+	}
+	clicks := []string{"graph fix", "scroll-terminal 60", "poll", "poll", "poll", "poll", "poll", "poll", "poll"}
+	page := showPage(t, pageScenario{Views: views, Clicks: clicks})
+	lines := strings.Split(page.Dialog.Tail, "\n")
+	if len(lines) != 1000 {
+		t.Fatalf("bounded tail has %d lines, want 1000", len(lines))
+	}
+	if lines[0] != "line 251" || lines[len(lines)-1] != "line 1250" {
+		t.Errorf("bounded tail spans %q..%q, want line 251..line 1250", lines[0], lines[len(lines)-1])
+	}
+	switched := showPage(t, pageScenario{
+		Views:  views[:2],
+		Clicks: []string{"graph fix", "scroll-terminal 40", "agent go test ./..."},
+	})
+	if switched.Dialog.Picked != "go test ./..." || !switched.Dialog.Following || switched.Dialog.ScrollTop != switched.Dialog.ScrollHeight {
+		t.Errorf("after switching agents: picked %q, following %v, scrollTop %d/%d", switched.Dialog.Picked, switched.Dialog.Following, switched.Dialog.ScrollTop, switched.Dialog.ScrollHeight)
 	}
 }
