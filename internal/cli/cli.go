@@ -792,7 +792,6 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	if err := sbx.Run("env", "create", "--force", "--no-input", directory); err != nil {
 		return 0, errorf("%s; run `stage down %s` to clean up", err, slug)
 	}
-	unlockBudget()
 	if task.GitConfig, err = source.ConfigFingerprint(task.RepoDir, task.Sandbox); err != nil {
 		return 0, err
 	}

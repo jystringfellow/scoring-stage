@@ -16,9 +16,14 @@ import (
 
 func setBudgetPollForTest(t *testing.T, interval time.Duration) {
 	t.Helper()
-	previous := budgetPollInterval
+	previousPoll := budgetPollInterval
+	previousLockWait := budgetLockWait
 	budgetPollInterval = interval
-	t.Cleanup(func() { budgetPollInterval = previous })
+	budgetLockWait = 40 * time.Millisecond
+	t.Cleanup(func() {
+		budgetPollInterval = previousPoll
+		budgetLockWait = previousLockWait
+	})
 }
 
 func atomicWriteFile(path, content string) error {
@@ -109,6 +114,7 @@ func TestUpRejectsInvalidCPUsMemoryAndWaitTimeoutFlags(t *testing.T) {
 		{[]string{"--cpus", "-2"}, "--cpus"},
 		{[]string{"--cpus", "2000"}, "--cpus"},
 		{[]string{"--memory", "0g"}, "--memory"},
+		{[]string{"--memory", "1.5g"}, "--memory"},
 		{[]string{"--memory", "8gb"}, "--memory"},
 		{[]string{"--memory", "-4g"}, "--memory"},
 		{[]string{"--wait-timeout", "10s"}, "--wait-timeout"},
@@ -319,7 +325,7 @@ func TestUpFailsFastAndHonoursWaitTimeoutWhenAnotherUpHoldsTheBudgetLock(t *test
 		holdBudgetLockForTest(t, h.home)
 
 		h.expect(1, "up", h.remote.Checkout, "blocked")
-		h.expectStderr("another stage up is creating a sandbox")
+		h.expectStderr("another stage up holds the memory budget lock")
 		h.expectStderr("--wait")
 	})
 
@@ -330,7 +336,7 @@ func TestUpFailsFastAndHonoursWaitTimeoutWhenAnotherUpHoldsTheBudgetLock(t *test
 
 		h.expect(1, "up", h.remote.Checkout, "timedout", "--wait", "--wait-timeout", "60ms")
 		h.expectStderr("timed out waiting for memory headroom")
-		h.expectStderr("another stage up is creating a sandbox")
+		h.expectStderr("another stage up holds the memory budget lock")
 	})
 
 	t.Run("--wait proceeds once lock is released", func(t *testing.T) {
@@ -401,6 +407,124 @@ func TestUpWithWaitTimeoutFailsWhenHeadroomDoesNotFreeInTime(t *testing.T) {
 	h.expectStderr("stage-busy (8g)")
 }
 
+func holdReservationForTest(t *testing.T, home, slug, memory string) func() {
+	t.Helper()
+	dir := filepath.Join(home, "reservations")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, slug+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(memory + "\n"); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = os.Remove(path)
+			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = file.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func TestConcurrentUpCallsSucceedInParallelWhenBudgetHasRoom(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"64g\"\n\n")
+	h.expect(0, "up", h.remote.Checkout, "existing")
+	h.sbx.SetSandboxes("stage-existing\n")
+	h.sbx.TrackCreated()
+	h.sbx.SlowCreate()
+
+	runUp := func(slug string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Stdin:                 strings.NewReader(""),
+			Stdout:                &stdout,
+			Stderr:                &stderr,
+			FindGh:                func() string { return h.gh },
+			BrokerPID:             func(string) int { return h.brokerPID },
+			SecretsManagerAnswers: func() bool { return h.brokerServesSM },
+			BrokerStart:           func(string) error { return nil },
+			IsTerminal:            func() bool { return false },
+			StdinIsTerminal:       func() bool { return false },
+			ReadSecret:            func() ([]byte, error) { return nil, nil },
+			GitHubAPI:             h.github.api(),
+			HostAWSProfiles:       func() ([]string, error) { return nil, nil },
+		}
+		code := app.Main([]string{"up", h.remote.Checkout, slug})
+		return code, stderr.String()
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	stderrs := make([]string, 2)
+	slugs := []string{"alpha", "beta"}
+	for i, slug := range slugs {
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			codes[idx], stderrs[idx] = runUp(name)
+		}(i, slug)
+	}
+	wg.Wait()
+
+	for i, code := range codes {
+		if code != 0 {
+			t.Errorf("%s exited %d, want 0:\n%s", slugs[i], code, stderrs[i])
+		}
+	}
+}
+
+func TestUpCountsActiveReservationsAndCleansStaleOnes(t *testing.T) {
+	setBudgetPollForTest(t, 15*time.Millisecond)
+
+	t.Run("active reservation counts toward budget and respects --wait-timeout", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"16g\"\n\n")
+		holdReservationForTest(t, h.home, "creating", "12g")
+
+		h.expect(1, "up", h.remote.Checkout, "next")
+		h.expectStderr("stage-creating (12g)")
+		h.expectStderr("max_total_memory (16g)")
+
+		h.expect(1, "up", h.remote.Checkout, "timedout", "--wait", "--wait-timeout", "60ms")
+		h.expectStderr("timed out waiting for memory headroom")
+		h.expectStderr("stage-creating (12g)")
+	})
+
+	t.Run("active reservation for same slug is refused", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"40g\"\n\n")
+		holdReservationForTest(t, h.home, "dup", "8g")
+
+		h.expect(1, "up", h.remote.Checkout, "dup")
+		h.expectStderr("already being created")
+	})
+
+	t.Run("unlocked stale reservation from crashed up is removed", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"16g\"\nmax_total_memory = \"32g\"\n\n")
+		stale := filepath.Join(h.home, "reservations", "crashed.lock")
+		testutil.WriteFile(t, stale, "24g\n")
+
+		h.expect(0, "up", h.remote.Checkout, "fresh")
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Errorf("stale reservation %s was not removed", stale)
+		}
+	})
+}
+
 func TestConcurrentUpCallsRespectMaxTotalMemoryUnderTheHostLock(t *testing.T) {
 	h := setup(t)
 	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"24g\"\nmax_total_memory = \"40g\"\n\n")
@@ -447,7 +571,7 @@ func TestConcurrentUpCallsRespectMaxTotalMemoryUnderTheHostLock(t *testing.T) {
 			succeeded++
 		case 1:
 			failed++
-			if !strings.Contains(stderrs[i], "max_total_memory") && !strings.Contains(stderrs[i], "budget lock") {
+			if !strings.Contains(stderrs[i], "max_total_memory") {
 				t.Errorf("%s failed without budget message: %s", slugs[i], stderrs[i])
 			}
 		default:

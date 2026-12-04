@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,7 +18,11 @@ import (
 	"github.com/jystringfellow/scoring-stage/internal/sbx"
 )
 
-var budgetPollInterval = 5 * time.Second
+var (
+	budgetPollInterval = 5 * time.Second
+	budgetLockPoll     = 10 * time.Millisecond
+	budgetLockWait     = 5 * time.Second
+)
 
 type runningMemory struct {
 	sandbox string
@@ -36,28 +41,33 @@ func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedByt
 	announced := false
 
 	for {
-		unlock, locked, err := lockBudgetFile(lockPath)
+		unlockLock, locked, err := acquireBudgetLock(lockPath, wait)
 		if err != nil {
 			return nil, err
 		}
 		var reason string
 		if !locked {
-			reason = "another stage up is creating a sandbox and holds the memory budget lock; retry shortly or rerun with --wait"
+			reason = "another stage up holds the memory budget lock; retry shortly or rerun with --wait"
 		} else {
 			var existing error
 			reason, existing, err = checkMemoryHeadroom(home, slug, targetSandbox, requestedBytes, budgetBytes)
 			if err != nil {
-				unlock()
+				unlockLock()
 				return nil, err
 			}
 			if existing != nil {
-				unlock()
+				unlockLock()
 				return nil, existing
 			}
 			if reason == "" {
-				return unlock, nil
+				releaseReservation, err := createBudgetReservation(home, slug, requestedBytes)
+				unlockLock()
+				if err != nil {
+					return nil, err
+				}
+				return releaseReservation, nil
 			}
-			unlock()
+			unlockLock()
 		}
 
 		if !wait {
@@ -82,6 +92,28 @@ func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedByt
 	}
 }
 
+func acquireBudgetLock(path string, wait bool) (func(), bool, error) {
+	unlock, locked, err := lockBudgetFile(path)
+	if err != nil || locked || wait {
+		return unlock, locked, err
+	}
+	limit := time.Now().Add(budgetLockWait)
+	for time.Now().Before(limit) {
+		sleep := budgetLockPoll
+		if remaining := time.Until(limit); remaining < sleep {
+			sleep = remaining
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+		unlock, locked, err = lockBudgetFile(path)
+		if err != nil || locked {
+			return unlock, locked, err
+		}
+	}
+	return nil, false, nil
+}
+
 func lockBudgetFile(path string) (func(), bool, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -103,6 +135,70 @@ func lockBudgetFile(path string) (func(), bool, error) {
 	}, true, nil
 }
 
+func createBudgetReservation(home, slug string, requestedBytes int64) (func(), error) {
+	dir := filepath.Join(home, "reservations")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, slug+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errorf("sandbox %s is already being created by another stage up", sandboxOf(slug))
+		}
+		return nil, err
+	}
+	if err := file.Truncate(0); err != nil {
+		_ = os.Remove(path)
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		file.Close()
+		return nil, err
+	}
+	if _, err := file.WriteString(config.FormatMemory(requestedBytes) + "\n"); err != nil {
+		_ = os.Remove(path)
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		file.Close()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = os.Remove(path)
+			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = file.Close()
+		})
+	}, nil
+}
+
+func inspectReservation(path string) (active bool, content string, err error) {
+	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, "", nil
+		}
+		return false, "", err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		_ = os.Remove(path)
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+		return false, "", nil
+	} else if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		file.Close()
+		return false, "", err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, 64))
+	file.Close()
+	if readErr != nil {
+		return true, "", nil
+	}
+	return true, string(raw), nil
+}
+
 func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budgetBytes int64) (reason string, existing error, err error) {
 	listed, err := sbx.List()
 	if err != nil {
@@ -111,6 +207,7 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 	var usedBytes int64
 	var running []runningMemory
 	var uncapped []string
+	listedSlugs := map[string]bool{}
 	for _, entry := range listed {
 		if entry.Name == targetSandbox {
 			return "", existingSandboxError(targetSandbox, slug), nil
@@ -119,6 +216,7 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 		if !ok || entry.Status == "stopped" {
 			continue
 		}
+		listedSlugs[entrySlug] = true
 		display := config.Printable(entry.Name)
 		_, bytes, found := recordedSandboxMemory(home, entrySlug)
 		if !found {
@@ -128,6 +226,40 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 		usedBytes += bytes
 		running = append(running, runningMemory{sandbox: display, bytes: bytes})
 	}
+
+	resDir := filepath.Join(home, "reservations")
+	resEntries, err := os.ReadDir(resDir)
+	if err != nil && !os.IsNotExist(err) {
+		return "", nil, err
+	}
+	for _, entry := range resEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".lock") {
+			continue
+		}
+		resSlug := strings.TrimSuffix(entry.Name(), ".lock")
+		active, raw, err := inspectReservation(filepath.Join(resDir, entry.Name()))
+		if err != nil {
+			return "", nil, err
+		}
+		if !active {
+			continue
+		}
+		if resSlug == slug {
+			return "", errorf("sandbox %s is already being created by another stage up", targetSandbox), nil
+		}
+		if listedSlugs[resSlug] {
+			continue
+		}
+		display := config.Printable(sandboxOf(resSlug))
+		_, bytes, err := config.ParseMemory(strings.TrimSpace(raw))
+		if err != nil {
+			uncapped = append(uncapped, display)
+			continue
+		}
+		usedBytes += bytes
+		running = append(running, runningMemory{sandbox: display, bytes: bytes})
+	}
+
 	sort.Strings(uncapped)
 	sort.Slice(running, func(i, j int) bool { return running[i].sandbox < running[j].sandbox })
 

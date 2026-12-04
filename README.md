@@ -1029,11 +1029,13 @@ max_total_memory = "32g"                           # cap across all running stag
 may set `[sandbox]`; a book, `[[repos]]` rule or repository config that sets it is refused. `--cpus`, `--memory` and
 `--disk` on `stage up` override the defaults for one sandbox; `stage mcp`'s `up` tool always uses the defaults and
 cannot raise them. When `max_total_memory` is set, every new sandbox must have a memory cap (from `[sandbox] memory`
-or `--memory`) that fits within it, and `stage up` serialises creation behind `~/.scoring-stage/budget.lock` and sums
-the recorded caps of running `stage-*` sandboxes (stopped sandboxes and non-stage sandboxes are not counted). If
-adding the new sandbox would exceed the budget, or if a running `stage-*` sandbox has no recorded cap, `stage up` fails
-fast by default and lists the running sandboxes and their caps. Pass `--wait` (optionally with `--wait-timeout 10m`)
-to wait until running sandboxes stop or are removed and headroom opens up.
+or `--memory`) that fits within it. `stage up` checks headroom behind `~/.scoring-stage/budget.lock`, records a
+per-slug reservation under `~/.scoring-stage/reservations/` while creation runs (so parallel `stage up` calls can
+create concurrently whenever headroom fits), and sums the recorded caps of non-`stopped` `stage-*` sandboxes and active
+reservations (stopped sandboxes and non-stage sandboxes are not counted). If adding the new sandbox would exceed the
+budget, or if a non-`stopped` `stage-*` sandbox has no recorded cap, `stage up` fails fast by default and lists the
+active sandboxes and their caps. Pass `--wait` (optionally with `--wait-timeout 10m`) to wait until sandboxes stop or
+are removed and headroom opens up.
 
 A book is a directory with a `book.toml`:
 
