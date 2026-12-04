@@ -83,7 +83,7 @@ func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.
 
 	h.expect(0, "up", h.remote.Checkout, "override", "--cpus", "2", "--memory", "4G", "--disk", "60g")
 	overrideEnv := testutil.ReadFile(t, filepath.Join(h.task("override"), "sbxenv.yaml"))
-	for _, want := range []string{"cpus: 2", `memory: "4g"`, `rootSize: "60g"`} {
+	for _, want := range []string{"cpus: 2", `memory: "4G"`, `rootSize: "60g"`} {
 		if !strings.Contains(overrideEnv, want) {
 			t.Errorf("override env lacks %s:\n%s", want, overrideEnv)
 		}
@@ -92,8 +92,8 @@ func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.
 	if err := json.Unmarshal([]byte(testutil.ReadFile(t, filepath.Join(h.task("override"), "task.json"))), &overrideTask); err != nil {
 		t.Fatal(err)
 	}
-	if overrideTask.Memory != "4g" {
-		t.Errorf("override task recorded memory=%q, want 4g", overrideTask.Memory)
+	if overrideTask.Memory != "4G" {
+		t.Errorf("override task recorded memory=%q, want 4G", overrideTask.Memory)
 	}
 
 	h.expect(0, "up", h.remote.Checkout, "planned", "--plan")
@@ -105,32 +105,48 @@ func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.
 	}
 }
 
-func TestUpRejectsInvalidCPUsMemoryAndWaitTimeoutFlags(t *testing.T) {
-	cases := []struct {
-		args     []string
-		fragment string
-	}{
-		{[]string{"--cpus", "0"}, "--cpus"},
-		{[]string{"--cpus", "-2"}, "--cpus"},
-		{[]string{"--cpus", "2000"}, "--cpus"},
-		{[]string{"--memory", "0g"}, "--memory"},
-		{[]string{"--memory", "1.5g"}, "--memory"},
-		{[]string{"--memory", "8gb"}, "--memory"},
-		{[]string{"--memory", "-4g"}, "--memory"},
-		{[]string{"--wait-timeout", "10s"}, "--wait-timeout"},
-		{[]string{"--wait", "--wait-timeout", "0s"}, "--wait-timeout"},
-		{[]string{"--wait", "--wait-timeout", "-5s"}, "--wait-timeout"},
-		{[]string{"--wait", "--wait-timeout", "soon"}, "--wait-timeout"},
-	}
-	for _, tc := range cases {
+func TestUpPassesThroughCPUsAndMemoryWithoutBudgetAndValidatesMemoryWithBudget(t *testing.T) {
+	t.Run("without max_total_memory flags pass through to sbx", func(t *testing.T) {
 		h := setup(t)
-		argv := append([]string{"up", h.remote.Checkout, "fix"}, tc.args...)
-		h.expect(2, argv...)
-		h.expectStderr(tc.fragment)
-		if _, err := os.Stat(h.task("fix")); !os.IsNotExist(err) {
-			t.Errorf("args %v left a task directory behind", tc.args)
+		h.expect(0, "up", h.remote.Checkout, "passthrough", "--plan", "--cpus", "0", "--memory", "1.5g")
+		env := testutil.ReadFile(t, filepath.Join(h.task("passthrough"), "sbxenv.yaml"))
+		for _, want := range []string{"cpus: 0", `memory: "1.5g"`} {
+			if !strings.Contains(env, want) {
+				t.Errorf("passthrough env lacks %s:\n%s", want, env)
+			}
 		}
-	}
+	})
+
+	t.Run("with max_total_memory unparseable --memory fails closed", func(t *testing.T) {
+		for _, mem := range []string{"0g", "1.5g", "8gb", "-4g"} {
+			h := setup(t)
+			writeGitHubSetup(t, h.home, "[sandbox]\nmax_total_memory = \"40g\"\n\n")
+			h.expect(1, "up", h.remote.Checkout, "badmem", "--memory", mem)
+			h.expectStderr("--memory")
+			h.expectStderr("max_total_memory")
+			if _, err := os.Stat(h.task("badmem")); !os.IsNotExist(err) {
+				t.Errorf("--memory %q left a task directory behind", mem)
+			}
+		}
+	})
+
+	t.Run("invalid --wait-timeout flags exit 2", func(t *testing.T) {
+		cases := [][]string{
+			{"--wait-timeout", "10s"},
+			{"--wait", "--wait-timeout", "0s"},
+			{"--wait", "--wait-timeout", "-5s"},
+			{"--wait", "--wait-timeout", "soon"},
+		}
+		for _, extra := range cases {
+			h := setup(t)
+			argv := append([]string{"up", h.remote.Checkout, "fix"}, extra...)
+			h.expect(2, argv...)
+			h.expectStderr("--wait-timeout")
+			if _, err := os.Stat(h.task("fix")); !os.IsNotExist(err) {
+				t.Errorf("args %v left a task directory behind", extra)
+			}
+		}
+	})
 }
 
 func TestUpRefusesUncappedOrOversizedSandboxWhenMaxTotalMemoryIsSet(t *testing.T) {
@@ -227,7 +243,20 @@ func TestUpFallsBackToEnvFileMemoryAndRefusesUncappedRunningStageSandboxes(t *te
 		h.expect(1, "up", h.remote.Checkout, "next")
 		h.expectStderr("stage-unknown")
 		h.expectStderr("no recorded memory cap")
+		h.expectStderr("sbx stop stage-unknown")
+		h.expectStderr("stage down unknown")
 		h.expectStderr("to wait for it to stop")
+	})
+
+	t.Run("names stop and down remedies when multiple running stage sandboxes are uncapped", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"4g\"\nmax_total_memory = \"16g\"\n\n")
+		h.sbx.SetSandboxes("stage-one\nstage-two\n")
+
+		h.expect(1, "up", h.remote.Checkout, "next")
+		h.expectStderr("stage-one, stage-two")
+		h.expectStderr("sbx stop")
+		h.expectStderr("stage down")
 	})
 
 	t.Run("escapes control characters in untrusted sandbox names", func(t *testing.T) {
@@ -510,6 +539,19 @@ func TestUpCountsActiveReservationsAndCleansStaleOnes(t *testing.T) {
 
 		h.expect(1, "up", h.remote.Checkout, "dup")
 		h.expectStderr("already being created")
+	})
+
+	t.Run("listed sandbox without task record yet uses its active reservation cap", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"4g\"\nmax_total_memory = \"16g\"\n\n")
+		holdReservationForTest(t, h.home, "creating", "8g")
+		h.sbx.SetSandboxes("stage-creating\n")
+
+		h.expect(0, "up", h.remote.Checkout, "fits", "--memory", "4g")
+
+		h.expect(1, "up", h.remote.Checkout, "over", "--memory", "12g")
+		h.expectStderr("stage-creating (8g)")
+		h.expectStderr("max_total_memory (16g)")
 	})
 
 	t.Run("unlocked stale reservation from crashed up is removed", func(t *testing.T) {

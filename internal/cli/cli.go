@@ -534,7 +534,7 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	cpus := fs.intFlag("cpus", "CPUs for the sandbox")
 	memory := fs.String("memory", "", "memory for the sandbox, such as 16g")
 	disk := fs.String("disk", "", "size of the sandbox's root disk, such as 40g")
-	waitBudget := fs.Bool("wait", false, "wait for running sandboxes to free memory when [sandbox] max_total_memory would be exceeded")
+	waitBudget := fs.Bool("wait", false, "wait indefinitely (polling every 5s) for memory headroom when [sandbox] max_total_memory would be exceeded, unless --wait-timeout is set")
 	waitTimeoutFlag := fs.String("wait-timeout", "", "maximum time to wait with --wait, such as 10m")
 	allowGlobal := fs.Bool("allow-global-policy", false, "continue even if the global sbx policy has allow rules")
 	allowSecrets := fs.Bool("allow-global-secrets", false, "continue even though sbx applies its global secrets to this sandbox")
@@ -543,19 +543,6 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	positional, err := fs.parse(args, "repo", "slug")
 	if err != nil {
 		return 0, err
-	}
-	if *cpus != nil {
-		if err := config.CheckCPUs(**cpus); err != nil {
-			return 0, &usageError{"argument --cpus: " + err.Error()}
-		}
-	}
-	var flagMemory string
-	var flagMemoryBytes int64
-	if *memory != "" {
-		flagMemory, flagMemoryBytes, err = config.ParseMemory(*memory)
-		if err != nil {
-			return 0, &usageError{"argument --memory: " + err.Error()}
-		}
 	}
 	if *disk != "" {
 		if err := config.CheckDiskSize(*disk); err != nil {
@@ -641,8 +628,8 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	if effectiveCPUs == nil {
 		effectiveCPUs = settings.Sandbox.CPUs
 	}
-	effectiveMemory := flagMemory
-	effectiveMemoryBytes := flagMemoryBytes
+	effectiveMemory := *memory
+	var effectiveMemoryBytes int64
 	if effectiveMemory == "" {
 		effectiveMemory = settings.Sandbox.Memory
 		effectiveMemoryBytes = settings.Sandbox.MemoryBytes
@@ -652,6 +639,14 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 		effectiveDisk = settings.Sandbox.Disk
 	}
 	if settings.Sandbox.MaxTotalMemoryBytes > 0 {
+		if *memory != "" {
+			normalized, bytes, err := config.ParseMemory(*memory)
+			if err != nil {
+				return 0, errorf("argument --memory: with [sandbox] max_total_memory (%s), %v", settings.Sandbox.MaxTotalMemory, err)
+			}
+			effectiveMemory = normalized
+			effectiveMemoryBytes = bytes
+		}
 		if effectiveMemoryBytes == 0 {
 			return 0, errorf("[sandbox] max_total_memory is %s, so every sandbox needs a memory cap; set memory under [sandbox] in %s or pass --memory",
 				settings.Sandbox.MaxTotalMemory, filepath.Join(home, "config.toml"))

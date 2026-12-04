@@ -1028,14 +1028,14 @@ max_total_memory = "32g"                           # cap across all running stag
 `[sandbox]` sets machine-wide sizing defaults and an optional host memory budget. Only your own `~/.scoring-stage/config.toml`
 may set `[sandbox]`; a book, `[[repos]]` rule or repository config that sets it is refused. `--cpus`, `--memory` and
 `--disk` on `stage up` override the defaults for one sandbox; `stage mcp`'s `up` tool always uses the defaults and
-cannot raise them. When `max_total_memory` is set, every new sandbox must have a memory cap (from `[sandbox] memory`
-or `--memory`) that fits within it. `stage up` checks headroom behind `~/.scoring-stage/budget.lock`, records a
-per-slug reservation under `~/.scoring-stage/reservations/` while creation runs (so parallel `stage up` calls can
-create concurrently whenever headroom fits), and sums the recorded caps of non-`stopped` `stage-*` sandboxes and active
-reservations (stopped sandboxes and non-stage sandboxes are not counted). If adding the new sandbox would exceed the
-budget, or if a non-`stopped` `stage-*` sandbox has no recorded cap, `stage up` fails fast by default and lists the
-active sandboxes and their caps. Pass `--wait` (optionally with `--wait-timeout 10m`) to wait until sandboxes stop or
-are removed and headroom opens up.
+cannot raise them. When `max_total_memory` is set, every new sandbox must have a memory cap in whole megabytes or
+gigabytes (from `[sandbox] memory` or `--memory`, such as `512m` or `8g`) that fits within it. `stage up` checks
+headroom behind `~/.scoring-stage/budget.lock`, records a per-slug reservation under `~/.scoring-stage/reservations/`
+while creation runs (so parallel `stage up` calls can create concurrently whenever headroom fits), and sums the
+recorded caps of non-`stopped` `stage-*` sandboxes and active reservations (stopped sandboxes and non-stage sandboxes
+are not counted). If adding the new sandbox would exceed the budget, or if a non-`stopped` `stage-*` sandbox has no
+recorded cap, `stage up` fails fast by default and lists the active sandboxes and their caps. Pass `--wait` to poll
+every 5 seconds and wait indefinitely until headroom opens up, or add `--wait-timeout 10m` to cap the wait.
 
 A book is a directory with a `book.toml`:
 

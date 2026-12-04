@@ -199,34 +199,18 @@ func inspectReservation(path string) (active bool, content string, err error) {
 	return true, string(raw), nil
 }
 
-func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budgetBytes int64) (reason string, existing error, err error) {
-	listed, err := sbx.List()
-	if err != nil {
-		return "", nil, err
-	}
-	var usedBytes int64
-	var running []runningMemory
-	var uncapped []string
-	listedSlugs := map[string]bool{}
-	for _, entry := range listed {
-		if entry.Name == targetSandbox {
-			return "", existingSandboxError(targetSandbox, slug), nil
-		}
-		entrySlug, ok := strings.CutPrefix(entry.Name, sandboxPrefix)
-		if !ok || entry.Status == "stopped" {
-			continue
-		}
-		listedSlugs[entrySlug] = true
-		display := config.Printable(entry.Name)
-		_, bytes, found := recordedSandboxMemory(home, entrySlug)
-		if !found {
-			uncapped = append(uncapped, display)
-			continue
-		}
-		usedBytes += bytes
-		running = append(running, runningMemory{sandbox: display, bytes: bytes})
-	}
+type reservationInfo struct {
+	bytes int64
+	valid bool
+}
 
+type uncappedSandbox struct {
+	sandbox string
+	slug    string
+}
+
+func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budgetBytes int64) (reason string, existing error, err error) {
+	activeReservations := map[string]reservationInfo{}
 	resDir := filepath.Join(home, "reservations")
 	resEntries, err := os.ReadDir(resDir)
 	if err != nil && !os.IsNotExist(err) {
@@ -247,28 +231,72 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 		if resSlug == slug {
 			return "", errorf("sandbox %s is already being created by another stage up", targetSandbox), nil
 		}
-		if listedSlugs[resSlug] {
+		_, bytes, err := config.ParseMemory(strings.TrimSpace(raw))
+		activeReservations[resSlug] = reservationInfo{bytes: bytes, valid: err == nil}
+	}
+
+	listed, err := sbx.List()
+	if err != nil {
+		return "", nil, err
+	}
+	var usedBytes int64
+	var running []runningMemory
+	var uncapped []uncappedSandbox
+	listedSlugs := map[string]bool{}
+	for _, entry := range listed {
+		if entry.Name == targetSandbox {
+			return "", existingSandboxError(targetSandbox, slug), nil
+		}
+		entrySlug, ok := strings.CutPrefix(entry.Name, sandboxPrefix)
+		if !ok || entry.Status == "stopped" {
 			continue
 		}
-		display := config.Printable(sandboxOf(resSlug))
-		_, bytes, err := config.ParseMemory(strings.TrimSpace(raw))
-		if err != nil {
-			uncapped = append(uncapped, display)
+		listedSlugs[entrySlug] = true
+		display := config.Printable(entry.Name)
+		_, bytes, found := recordedSandboxMemory(home, entrySlug)
+		if !found {
+			if res, ok := activeReservations[entrySlug]; ok && res.valid {
+				bytes = res.bytes
+				found = true
+			}
+		}
+		if !found {
+			uncapped = append(uncapped, uncappedSandbox{sandbox: display, slug: config.Printable(entrySlug)})
 			continue
 		}
 		usedBytes += bytes
 		running = append(running, runningMemory{sandbox: display, bytes: bytes})
 	}
 
-	sort.Strings(uncapped)
+	for resSlug, res := range activeReservations {
+		if listedSlugs[resSlug] {
+			continue
+		}
+		display := config.Printable(sandboxOf(resSlug))
+		if !res.valid {
+			uncapped = append(uncapped, uncappedSandbox{sandbox: display, slug: config.Printable(resSlug)})
+			continue
+		}
+		usedBytes += res.bytes
+		running = append(running, runningMemory{sandbox: display, bytes: res.bytes})
+	}
+
+	sort.Slice(uncapped, func(i, j int) bool { return uncapped[i].sandbox < uncapped[j].sandbox })
 	sort.Slice(running, func(i, j int) bool { return running[i].sandbox < running[j].sandbox })
 
 	budgetText := config.FormatMemory(budgetBytes)
 	if len(uncapped) > 0 {
 		if len(uncapped) == 1 {
-			return fmt.Sprintf("running sandbox %s has no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove it first, or rerun with --wait to wait for it to stop", uncapped[0], budgetText), nil, nil
+			one := uncapped[0]
+			return fmt.Sprintf("running sandbox %s has no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop it (sbx stop %s), remove it (stage down %s), or rerun with --wait to wait for it to stop",
+				one.sandbox, budgetText, one.sandbox, one.slug), nil, nil
 		}
-		return fmt.Sprintf("running sandboxes %s have no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove them first, or rerun with --wait to wait for them to stop", strings.Join(uncapped, ", "), budgetText), nil, nil
+		var names []string
+		for _, item := range uncapped {
+			names = append(names, item.sandbox)
+		}
+		return fmt.Sprintf("running sandboxes %s have no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop them with sbx stop or remove them with stage down, or rerun with --wait to wait for them to stop",
+			strings.Join(names, ", "), budgetText), nil, nil
 	}
 	if usedBytes+requestedBytes <= budgetBytes {
 		return "", nil, nil
