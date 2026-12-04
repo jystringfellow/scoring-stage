@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,15 +21,36 @@ func setBudgetPollForTest(t *testing.T, interval time.Duration) {
 	t.Cleanup(func() { budgetPollInterval = previous })
 }
 
-func atomicWriteFile(t *testing.T, path, content string) {
-	t.Helper()
+func atomicWriteFile(path, content string) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func holdBudgetLockForTest(t *testing.T, home string) func() {
+	t.Helper()
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	file, err := os.OpenFile(filepath.Join(home, "budget.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = file.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
 }
 
 func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.T) {
@@ -42,12 +64,16 @@ func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.
 			t.Errorf("defaults env lacks %s:\n%s", want, env)
 		}
 	}
+	rawTask := testutil.ReadFile(t, filepath.Join(h.task("defaults"), "task.json"))
+	if strings.Contains(rawTask, `"cpus"`) {
+		t.Errorf("task.json should not persist unused cpus field:\n%s", rawTask)
+	}
 	var task Task
-	if err := json.Unmarshal([]byte(testutil.ReadFile(t, filepath.Join(h.task("defaults"), "task.json"))), &task); err != nil {
+	if err := json.Unmarshal([]byte(rawTask), &task); err != nil {
 		t.Fatal(err)
 	}
-	if task.CPUs != 4 || task.Memory != "8g" {
-		t.Errorf("task recorded cpus=%d memory=%q, want 4 and 8g", task.CPUs, task.Memory)
+	if task.Memory != "8g" {
+		t.Errorf("task recorded memory=%q, want 8g", task.Memory)
 	}
 
 	h.expect(0, "up", h.remote.Checkout, "override", "--cpus", "2", "--memory", "4G", "--disk", "60g")
@@ -61,8 +87,8 @@ func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.
 	if err := json.Unmarshal([]byte(testutil.ReadFile(t, filepath.Join(h.task("override"), "task.json"))), &overrideTask); err != nil {
 		t.Fatal(err)
 	}
-	if overrideTask.CPUs != 2 || overrideTask.Memory != "4g" {
-		t.Errorf("override task recorded cpus=%d memory=%q, want 2 and 4g", overrideTask.CPUs, overrideTask.Memory)
+	if overrideTask.Memory != "4g" {
+		t.Errorf("override task recorded memory=%q, want 4g", overrideTask.Memory)
 	}
 
 	h.expect(0, "up", h.remote.Checkout, "planned", "--plan")
@@ -160,6 +186,18 @@ func TestUpEnforcesMaxTotalMemoryAcrossRunningStageSandboxesOnly(t *testing.T) {
 	}
 }
 
+func TestUpCountsNonStoppedStageSandboxesTowardMaxTotalMemory(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"16g\"\n\n")
+	h.expect(0, "up", h.remote.Checkout, "booting", "--memory", "12g")
+	h.expect(0, "up", h.remote.Checkout, "idle", "--memory", "16g")
+
+	h.sbx.SetListing(`[{"name":"stage-booting","status":"starting"},{"name":"stage-idle","status":"stopped"}]`)
+	h.expect(1, "up", h.remote.Checkout, "next", "--memory", "8g")
+	h.expectStderr("stage-booting (12g)")
+	h.expectStderr("16g")
+}
+
 func TestUpFallsBackToEnvFileMemoryAndRefusesUncappedRunningStageSandboxes(t *testing.T) {
 	t.Run("reads memory from sbxenv.yaml when older task.json lacks memory", func(t *testing.T) {
 		h := setup(t)
@@ -183,6 +221,7 @@ func TestUpFallsBackToEnvFileMemoryAndRefusesUncappedRunningStageSandboxes(t *te
 		h.expect(1, "up", h.remote.Checkout, "next")
 		h.expectStderr("stage-unknown")
 		h.expectStderr("no recorded memory cap")
+		h.expectStderr("to wait for it to stop")
 	})
 
 	t.Run("escapes control characters in untrusted sandbox names", func(t *testing.T) {
@@ -232,11 +271,15 @@ func TestUpWithWaitQueuesUntilRunningSandboxFreesHeadroom(t *testing.T) {
 
 	stderr := &notifyWriter{needle: "waiting for memory headroom", ch: make(chan struct{})}
 	var stdout bytes.Buffer
+	writeErr := make(chan error, 1)
 	go func() {
 		<-stderr.ch
 		time.Sleep(45 * time.Millisecond)
-		atomicWriteFile(t, filepath.Join(h.sbx.State, "stopped"), "stage-busy\n")
-		atomicWriteFile(t, filepath.Join(h.sbx.State, "sandboxes"), "")
+		if err := atomicWriteFile(filepath.Join(h.sbx.State, "stopped"), "stage-busy\n"); err != nil {
+			writeErr <- err
+			return
+		}
+		writeErr <- atomicWriteFile(filepath.Join(h.sbx.State, "sandboxes"), "")
 	}()
 
 	app := &App{
@@ -256,11 +299,93 @@ func TestUpWithWaitQueuesUntilRunningSandboxFreesHeadroom(t *testing.T) {
 	if code := app.Main([]string{"up", h.remote.Checkout, "queued", "--wait", "--wait-timeout", "5s"}); code != 0 {
 		t.Fatalf("stage up --wait = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
 	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
+	}
 	if count := strings.Count(stderr.String(), "waiting for memory headroom"); count != 1 {
 		t.Errorf("expected 1 waiting notice on stderr, got %d:\n%s", count, stderr.String())
 	}
 	if !strings.HasPrefix(h.sbx.LastCall(), "env create") {
 		t.Errorf("last call = %q, want env create", h.sbx.LastCall())
+	}
+}
+
+func TestUpFailsFastAndHonoursWaitTimeoutWhenAnotherUpHoldsTheBudgetLock(t *testing.T) {
+	setBudgetPollForTest(t, 15*time.Millisecond)
+
+	t.Run("fail fast without --wait", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"40g\"\n\n")
+		holdBudgetLockForTest(t, h.home)
+
+		h.expect(1, "up", h.remote.Checkout, "blocked")
+		h.expectStderr("another stage up is creating a sandbox")
+		h.expectStderr("--wait")
+	})
+
+	t.Run("--wait-timeout expires while lock is held", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"40g\"\n\n")
+		holdBudgetLockForTest(t, h.home)
+
+		h.expect(1, "up", h.remote.Checkout, "timedout", "--wait", "--wait-timeout", "60ms")
+		h.expectStderr("timed out waiting for memory headroom")
+		h.expectStderr("another stage up is creating a sandbox")
+	})
+
+	t.Run("--wait proceeds once lock is released", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"40g\"\n\n")
+		release := holdBudgetLockForTest(t, h.home)
+
+		stderr := &notifyWriter{needle: "waiting for memory headroom", ch: make(chan struct{})}
+		var stdout bytes.Buffer
+		go func() {
+			<-stderr.ch
+			time.Sleep(30 * time.Millisecond)
+			release()
+		}()
+
+		app := &App{
+			Stdin:                 strings.NewReader(""),
+			Stdout:                &stdout,
+			Stderr:                stderr,
+			FindGh:                func() string { return h.gh },
+			BrokerPID:             func(string) int { return h.brokerPID },
+			SecretsManagerAnswers: func() bool { return h.brokerServesSM },
+			BrokerStart:           func(string) error { return nil },
+			IsTerminal:            func() bool { return false },
+			StdinIsTerminal:       func() bool { return false },
+			ReadSecret:            func() ([]byte, error) { return nil, nil },
+			GitHubAPI:             h.github.api(),
+			HostAWSProfiles:       func() ([]string, error) { return nil, nil },
+		}
+		if code := app.Main([]string{"up", h.remote.Checkout, "queued", "--wait", "--wait-timeout", "5s"}); code != 0 {
+			t.Fatalf("stage up --wait = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+		}
+		if count := strings.Count(stderr.String(), "waiting for memory headroom"); count != 1 {
+			t.Errorf("expected 1 waiting notice on stderr, got %d:\n%s", count, stderr.String())
+		}
+	})
+}
+
+func TestBudgetLockCreatesStageHomeWithOwnerOnlyPermissions(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "fresh-home")
+	app := &App{Stderr: &bytes.Buffer{}}
+	testutil.NewFakeSbx(t)
+
+	unlock, err := app.acquireMemoryBudget(home, "fix", "stage-fix", 8<<30, 16<<30, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	info, err := os.Stat(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Errorf("stage home permissions = %#o, want 0700", perm)
 	}
 }
 
@@ -322,7 +447,7 @@ func TestConcurrentUpCallsRespectMaxTotalMemoryUnderTheHostLock(t *testing.T) {
 			succeeded++
 		case 1:
 			failed++
-			if !strings.Contains(stderrs[i], "max_total_memory") {
+			if !strings.Contains(stderrs[i], "max_total_memory") && !strings.Contains(stderrs[i], "budget lock") {
 				t.Errorf("%s failed without budget message: %s", slugs[i], stderrs[i])
 			}
 		default:

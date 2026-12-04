@@ -84,7 +84,6 @@ type Task struct {
 	GitConfig  string   `json:"git_config,omitempty"`
 	Takes      []string `json:"takes,omitempty"`
 	BaseBranch string   `json:"base_branch,omitempty"`
-	CPUs       int      `json:"cpus,omitempty"`
 	Memory     string   `json:"memory,omitempty"`
 	Ships      []Ship   `json:"ships,omitempty"`
 }
@@ -767,9 +766,6 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 		return 0, err
 	}
 	task := Task{Slug: slug, Sandbox: sandbox, RepoDir: config.Resolve(scratch), GitHubRepo: github, SourceRepo: repo, Agents: composition.Agents, Takes: composition.Takes, BaseBranch: branch, Memory: effectiveMemory}
-	if effectiveCPUs != nil {
-		task.CPUs = *effectiveCPUs
-	}
 	_, recordErr := os.Lstat(filepath.Join(directory, "task.json"))
 	if earlier, err := loadTask(home, slug); err == nil {
 		task.Ships = earlier.Ships

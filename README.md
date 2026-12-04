@@ -1662,11 +1662,11 @@ and what has not been run live yet.
   command is gone. Job output is merged, untrusted stdout and stderr, capped at 1 GiB.
 - **Starting jobs and down are not serialized.** A job started after down's running-job check can lose its output
   when down removes the task. Do not start new jobs while removing their sandbox.
-- **`[sandbox] max_total_memory` budgets running `stage-*` caps only.** It counts the configured memory cap of each
-  running `stage-*` sandbox rather than live memory use, and does not account for stopped sandboxes (which sbx can
-  restart on `stage exec` or `stage shell`), non-stage sbx sandboxes, or other host processes. When a running
-  `stage-*` sandbox has no recorded cap in its `task.json` or `sbxenv.yaml`, admission fails closed (or waits with
-  `--wait`) until that sandbox stops or is removed. `[sandbox]` defaults and budget admission have run only against
+- **`[sandbox] max_total_memory` budgets non-stopped `stage-*` caps only.** It counts the configured memory cap of each
+  `stage-*` sandbox whose status is not `stopped` rather than live memory use, and does not account for stopped
+  sandboxes (which sbx can restart on `stage exec` or `stage shell`), non-stage sbx sandboxes, or other host processes.
+  When a non-stopped `stage-*` sandbox has no recorded cap in its `task.json` or `sbxenv.yaml`, admission fails closed
+  (or waits with `--wait` until it stops or is removed). `[sandbox]` defaults and budget admission have run only against
   fakes.
 - **The protected-path check does not see an older version restored.** `ship` checks what the sandbox's commits
   change from where they meet the branch on GitHub. A commit built on an older commit of that branch keeps the

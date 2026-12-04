@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ type runningMemory struct {
 }
 
 func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedBytes, budgetBytes int64, wait bool, waitTimeout time.Duration) (func(), error) {
-	if err := os.MkdirAll(home, 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, err
 	}
 	lockPath := filepath.Join(home, "budget.lock")
@@ -35,23 +36,29 @@ func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedByt
 	announced := false
 
 	for {
-		unlock, err := lockBudgetFile(lockPath)
+		unlock, locked, err := lockBudgetFile(lockPath)
 		if err != nil {
 			return nil, err
 		}
-		reason, existing, err := checkMemoryHeadroom(home, slug, targetSandbox, requestedBytes, budgetBytes)
-		if err != nil {
+		var reason string
+		if !locked {
+			reason = "another stage up is creating a sandbox and holds the memory budget lock; retry shortly or rerun with --wait"
+		} else {
+			var existing error
+			reason, existing, err = checkMemoryHeadroom(home, slug, targetSandbox, requestedBytes, budgetBytes)
+			if err != nil {
+				unlock()
+				return nil, err
+			}
+			if existing != nil {
+				unlock()
+				return nil, existing
+			}
+			if reason == "" {
+				return unlock, nil
+			}
 			unlock()
-			return nil, err
 		}
-		if existing != nil {
-			unlock()
-			return nil, existing
-		}
-		if reason == "" {
-			return unlock, nil
-		}
-		unlock()
 
 		if !wait {
 			return nil, errorf("%s", reason)
@@ -75,14 +82,17 @@ func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedByt
 	}
 }
 
-func lockBudgetFile(path string) (func(), error) {
+func lockBudgetFile(path string) (func(), bool, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, err
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
 	var once sync.Once
 	return func() {
@@ -90,7 +100,7 @@ func lockBudgetFile(path string) (func(), error) {
 			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 			_ = file.Close()
 		})
-	}, nil
+	}, true, nil
 }
 
 func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budgetBytes int64) (reason string, existing error, err error) {
@@ -106,7 +116,7 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 			return "", existingSandboxError(targetSandbox, slug), nil
 		}
 		entrySlug, ok := strings.CutPrefix(entry.Name, sandboxPrefix)
-		if !ok || entry.Status != "running" {
+		if !ok || entry.Status == "stopped" {
 			continue
 		}
 		display := config.Printable(entry.Name)
@@ -124,9 +134,9 @@ func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budge
 	budgetText := config.FormatMemory(budgetBytes)
 	if len(uncapped) > 0 {
 		if len(uncapped) == 1 {
-			return fmt.Sprintf("running sandbox %s has no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove it first, or rerun with --wait", uncapped[0], budgetText), nil, nil
+			return fmt.Sprintf("running sandbox %s has no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove it first, or rerun with --wait to wait for it to stop", uncapped[0], budgetText), nil, nil
 		}
-		return fmt.Sprintf("running sandboxes %s have no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove them first, or rerun with --wait", strings.Join(uncapped, ", "), budgetText), nil, nil
+		return fmt.Sprintf("running sandboxes %s have no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove them first, or rerun with --wait to wait for them to stop", strings.Join(uncapped, ", "), budgetText), nil, nil
 	}
 	if usedBytes+requestedBytes <= budgetBytes {
 		return "", nil, nil
