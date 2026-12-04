@@ -739,16 +739,64 @@ button.node[aria-pressed="true"] {
   border-top: 1px solid var(--line);
 }
 
+.agent-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+
 .agent h3 {
-  margin: 0 0 8px;
+  margin: 0;
   font-size: 15px;
+}
+
+.terminal-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.terminal-bar[hidden] {
+  display: none;
+}
+
+.terminal-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.follow-toggle {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border-color: var(--line2);
+  background: var(--inset);
+  color: var(--text);
+}
+
+.follow-toggle.following {
+  border-color: var(--accent-ink);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.follow-toggle.has-new {
+  border-color: var(--second);
+  background: var(--second);
+  color: var(--on-second);
 }
 
 .agent .terminal {
   margin: 0 0 12px;
   padding: 12px 14px;
-  max-height: 320px;
+  max-height: min(380px, 44vh);
   overflow: auto;
+  overflow-anchor: none;
   background: var(--term-bg);
   color: var(--term-fg);
   border: 1px solid var(--line);

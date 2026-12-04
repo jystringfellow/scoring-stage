@@ -322,6 +322,20 @@ func TestATerminalsBlankLinesAreTrimmedAndCollapsed(t *testing.T) {
 	}
 }
 
+func TestATerminalsTailKeepsUpToTwoHundredLines(t *testing.T) {
+	var builder strings.Builder
+	for i := 1; i <= 240; i++ {
+		fmt.Fprintf(&builder, "line %03d\n", i)
+	}
+	got := lastLines(builder.String())
+	if len(got) != 200 || got[0] != "line 041" || got[len(got)-1] != "line 240" {
+		t.Errorf("got %d lines (%q..%q), want 200 lines from line 041..line 240", len(got), got[0], got[len(got)-1])
+	}
+	if !strings.Contains(readScript, "tmux capture-pane -p -J -S -200") {
+		t.Errorf("read.sh does not capture 200 lines of scrollback")
+	}
+}
+
 func TestACAOStateThatIsAlsoCAOsWordIsNotRepeated(t *testing.T) {
 	h := readyToRead(t)
 	serveCAO(h, "9889")
