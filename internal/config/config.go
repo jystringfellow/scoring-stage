@@ -39,7 +39,7 @@ func domains(kind string, hosts ...string) map[string]any {
 }
 
 var (
-	userKeys      = []string{"books", "base", "agents", "agent", "copy_logins", "github", "kits", "aws", "secrets", "bindings", "ship", "takes", "gear", "hall"}
+	userKeys      = []string{"books", "base", "agents", "agent", "copy_logins", "github", "kits", "aws", "secrets", "bindings", "ship", "takes", "gear", "hall", "sandbox"}
 	bookKeys      = []string{"name", "description", "base", "agents", "kits", "aws", "secrets", "bindings", "repos", "takes", "includes"}
 	repoMatchKeys = []string{"match", "agents", "kits", "aws"}
 	awsKeys       = []string{"profiles", "region", "default_profile", "secrets_manager"}
@@ -149,6 +149,7 @@ type Settings struct {
 	takes      []string
 	Gear       []Gear
 	Hall       Hall
+	Sandbox    SandboxSettings
 	githubMode string
 	githubApp  string
 }
@@ -362,6 +363,9 @@ func LoadSettings(home string) (*Settings, error) {
 	if settings.Hall, err = decodeHall(data["hall"], path); err != nil {
 		return nil, err
 	}
+	if settings.Sandbox, err = decodeSandbox(data["sandbox"], path); err != nil {
+		return nil, err
+	}
 	if err := settings.decodeBooks(data["books"], path); err != nil {
 		return nil, err
 	}
@@ -395,6 +399,9 @@ func LoadBook(agents Agents, path string) (*Book, error) {
 		return nil, err
 	}
 	if err := refuseHall(data, manifest+": a book"); err != nil {
+		return nil, err
+	}
+	if err := refuseSandbox(data, manifest+": a book"); err != nil {
 		return nil, err
 	}
 	if err := checkKeys(data, bookKeys, manifest); err != nil {
@@ -473,6 +480,9 @@ func LoadBook(agents Agents, path string) (*Book, error) {
 			return nil, err
 		}
 		if err := refuseHall(table, where+": a [[repos]] rule"); err != nil {
+			return nil, err
+		}
+		if err := refuseSandbox(table, where+": a [[repos]] rule"); err != nil {
 			return nil, err
 		}
 		if err := checkKeys(table, repoMatchKeys, where); err != nil {

@@ -30,6 +30,7 @@ the host, compute a secret, or choose which sandbox gets which grant. Those are 
 | What a kept take belongs to (repository, base branch, ships, pull requests) | `stage`: each `ship` is recorded on the task, and each take carries a `stage.json` stage writes; a sandbox cannot supply it |
 | What each stage is and what runs in it (`stage list`, and the page `stage hall` serves on loopback from the same data) | `stage`, read-only: one `sbx ls --json` joined with its task records, and one `sbx exec -i ... sh -s` per stage that is running and has a task, carrying a fixed script that reads `df`, CAO's API on the stage's loopback and `tmux capture-pane`; sbx has no view of what runs inside a sandbox, and CAO's port is never published |
 | Reporting sbx's global credential bindings | `stage setup`, read-only; `credentials.yaml` stays sbx's |
+| Default sandbox sizing (`[sandbox] cpus`, `memory`, `disk`) and host-wide memory admission (`[sandbox] max_total_memory`) | `stage`, from the user's config only: `stage up` writes defaults into `sandboxOptions` and serialises creation behind `~/.scoring-stage/budget.lock`, checking running `stage-*` caps from `sbx ls --json` and task records; sbx has no host-wide memory budget across sandboxes |
 | A procedure for working out a repository's sandbox needs | `stage init --guide`, carried text; books and kits own toolchains and grants |
 
 `stage up` expresses all of it as one sbx environment file and lets `sbx env create` apply it, so a sandbox's

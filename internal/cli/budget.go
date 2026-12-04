@@ -1,0 +1,176 @@
+package cli
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/jystringfellow/scoring-stage/internal/config"
+	"github.com/jystringfellow/scoring-stage/internal/sbx"
+)
+
+var budgetPollInterval = 5 * time.Second
+
+type runningMemory struct {
+	sandbox string
+	bytes   int64
+}
+
+func (a *App) acquireMemoryBudget(home, slug, targetSandbox string, requestedBytes, budgetBytes int64, wait bool, waitTimeout time.Duration) (func(), error) {
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(home, "budget.lock")
+	var deadline time.Time
+	if wait && waitTimeout > 0 {
+		deadline = time.Now().Add(waitTimeout)
+	}
+	announced := false
+
+	for {
+		unlock, err := lockBudgetFile(lockPath)
+		if err != nil {
+			return nil, err
+		}
+		reason, existing, err := checkMemoryHeadroom(home, slug, targetSandbox, requestedBytes, budgetBytes)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+		if existing != nil {
+			unlock()
+			return nil, existing
+		}
+		if reason == "" {
+			return unlock, nil
+		}
+		unlock()
+
+		if !wait {
+			return nil, errorf("%s", reason)
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return nil, errorf("timed out waiting for memory headroom after %s: %s", waitTimeout, reason)
+		}
+		if !announced {
+			fmt.Fprintf(a.Stderr, "stage: waiting for memory headroom: %s\n", reason)
+			announced = true
+		}
+		sleep := budgetPollInterval
+		if !deadline.IsZero() {
+			if remaining := time.Until(deadline); remaining < sleep {
+				sleep = remaining
+			}
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+	}
+}
+
+func lockBudgetFile(path string) (func(), error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		file.Close()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = file.Close()
+		})
+	}, nil
+}
+
+func checkMemoryHeadroom(home, slug, targetSandbox string, requestedBytes, budgetBytes int64) (reason string, existing error, err error) {
+	listed, err := sbx.List()
+	if err != nil {
+		return "", nil, err
+	}
+	var usedBytes int64
+	var running []runningMemory
+	var uncapped []string
+	for _, entry := range listed {
+		if entry.Name == targetSandbox {
+			return "", existingSandboxError(targetSandbox, slug), nil
+		}
+		entrySlug, ok := strings.CutPrefix(entry.Name, sandboxPrefix)
+		if !ok || entry.Status != "running" {
+			continue
+		}
+		display := config.Printable(entry.Name)
+		_, bytes, found := recordedSandboxMemory(home, entrySlug)
+		if !found {
+			uncapped = append(uncapped, display)
+			continue
+		}
+		usedBytes += bytes
+		running = append(running, runningMemory{sandbox: display, bytes: bytes})
+	}
+	sort.Strings(uncapped)
+	sort.Slice(running, func(i, j int) bool { return running[i].sandbox < running[j].sandbox })
+
+	budgetText := config.FormatMemory(budgetBytes)
+	if len(uncapped) > 0 {
+		if len(uncapped) == 1 {
+			return fmt.Sprintf("running sandbox %s has no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove it first, or rerun with --wait", uncapped[0], budgetText), nil, nil
+		}
+		return fmt.Sprintf("running sandboxes %s have no recorded memory cap, so stage cannot check [sandbox] max_total_memory (%s); stop or remove them first, or rerun with --wait", strings.Join(uncapped, ", "), budgetText), nil, nil
+	}
+	if usedBytes+requestedBytes <= budgetBytes {
+		return "", nil, nil
+	}
+	var detail []string
+	for _, item := range running {
+		detail = append(detail, fmt.Sprintf("%s (%s)", item.sandbox, config.FormatMemory(item.bytes)))
+	}
+	return fmt.Sprintf("running sandboxes use %s (%s); adding %s would exceed [sandbox] max_total_memory (%s). Stop a sandbox with stage down or rerun with --wait",
+		config.FormatMemory(usedBytes), strings.Join(detail, ", "), config.FormatMemory(requestedBytes), budgetText), nil, nil
+}
+
+func recordedSandboxMemory(home, slug string) (string, int64, bool) {
+	if _, err := checkSlug(slug); err != nil {
+		return "", 0, false
+	}
+	if task, err := loadTask(home, slug); err == nil && task.Memory != "" {
+		if normalized, bytes, err := config.ParseMemory(task.Memory); err == nil {
+			return normalized, bytes, true
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(taskDir(home, slug), "sbxenv.yaml"))
+	if err != nil {
+		return "", 0, false
+	}
+	var env struct {
+		SandboxOptions struct {
+			Memory string `yaml:"memory"`
+		} `yaml:"sandboxOptions"`
+	}
+	if err := yaml.Unmarshal(raw, &env); err != nil || env.SandboxOptions.Memory == "" {
+		return "", 0, false
+	}
+	normalized, bytes, err := config.ParseMemory(env.SandboxOptions.Memory)
+	if err != nil {
+		return "", 0, false
+	}
+	return normalized, bytes, true
+}
+
+func existingSandboxError(sandbox, slug string) error {
+	return errorf("sandbox %s already exists. stage up does not change a sandbox that exists: it keeps the secrets, bindings, kits and gear it was created with, "+
+		"so a changed login on your machine does not reach it by itself.\n"+
+		"  For a changed login, `stage secrets refresh %s` has sbx run the sandbox's secret commands again; the sandbox keeps its files.\n"+
+		"  For anything else, keep what you need with `stage take %s` and run `stage down %s`, then `stage up` again; "+
+		"the new sandbox starts from your repository, not from this one's files", sandbox, slug, slug, slug)
+}

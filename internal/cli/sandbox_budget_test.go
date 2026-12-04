@@ -1,0 +1,351 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jystringfellow/scoring-stage/internal/testutil"
+)
+
+func setBudgetPollForTest(t *testing.T, interval time.Duration) {
+	t.Helper()
+	previous := budgetPollInterval
+	budgetPollInterval = interval
+	t.Cleanup(func() { budgetPollInterval = previous })
+}
+
+func atomicWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpAppliesSandboxDefaultsFromUsersConfigAndLetsFlagsOverride(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\ncpus = 4\nmemory = \"8g\"\ndisk = \"40g\"\n\n")
+
+	h.expect(0, "up", h.remote.Checkout, "defaults")
+	env := testutil.ReadFile(t, filepath.Join(h.task("defaults"), "sbxenv.yaml"))
+	for _, want := range []string{"sandboxOptions:", "cpus: 4", `memory: "8g"`, `rootSize: "40g"`} {
+		if !strings.Contains(env, want) {
+			t.Errorf("defaults env lacks %s:\n%s", want, env)
+		}
+	}
+	var task Task
+	if err := json.Unmarshal([]byte(testutil.ReadFile(t, filepath.Join(h.task("defaults"), "task.json"))), &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.CPUs != 4 || task.Memory != "8g" {
+		t.Errorf("task recorded cpus=%d memory=%q, want 4 and 8g", task.CPUs, task.Memory)
+	}
+
+	h.expect(0, "up", h.remote.Checkout, "override", "--cpus", "2", "--memory", "4G", "--disk", "60g")
+	overrideEnv := testutil.ReadFile(t, filepath.Join(h.task("override"), "sbxenv.yaml"))
+	for _, want := range []string{"cpus: 2", `memory: "4g"`, `rootSize: "60g"`} {
+		if !strings.Contains(overrideEnv, want) {
+			t.Errorf("override env lacks %s:\n%s", want, overrideEnv)
+		}
+	}
+	var overrideTask Task
+	if err := json.Unmarshal([]byte(testutil.ReadFile(t, filepath.Join(h.task("override"), "task.json"))), &overrideTask); err != nil {
+		t.Fatal(err)
+	}
+	if overrideTask.CPUs != 2 || overrideTask.Memory != "4g" {
+		t.Errorf("override task recorded cpus=%d memory=%q, want 2 and 4g", overrideTask.CPUs, overrideTask.Memory)
+	}
+
+	h.expect(0, "up", h.remote.Checkout, "planned", "--plan")
+	plannedEnv := testutil.ReadFile(t, filepath.Join(h.task("planned"), "sbxenv.yaml"))
+	for _, want := range []string{"cpus: 4", `memory: "8g"`, `rootSize: "40g"`} {
+		if !strings.Contains(plannedEnv, want) {
+			t.Errorf("planned env lacks %s:\n%s", want, plannedEnv)
+		}
+	}
+}
+
+func TestUpRejectsInvalidCPUsMemoryAndWaitTimeoutFlags(t *testing.T) {
+	cases := []struct {
+		args     []string
+		fragment string
+	}{
+		{[]string{"--cpus", "0"}, "--cpus"},
+		{[]string{"--cpus", "-2"}, "--cpus"},
+		{[]string{"--cpus", "2000"}, "--cpus"},
+		{[]string{"--memory", "0g"}, "--memory"},
+		{[]string{"--memory", "8gb"}, "--memory"},
+		{[]string{"--memory", "-4g"}, "--memory"},
+		{[]string{"--wait-timeout", "10s"}, "--wait-timeout"},
+		{[]string{"--wait", "--wait-timeout", "0s"}, "--wait-timeout"},
+		{[]string{"--wait", "--wait-timeout", "-5s"}, "--wait-timeout"},
+		{[]string{"--wait", "--wait-timeout", "soon"}, "--wait-timeout"},
+	}
+	for _, tc := range cases {
+		h := setup(t)
+		argv := append([]string{"up", h.remote.Checkout, "fix"}, tc.args...)
+		h.expect(2, argv...)
+		h.expectStderr(tc.fragment)
+		if _, err := os.Stat(h.task("fix")); !os.IsNotExist(err) {
+			t.Errorf("args %v left a task directory behind", tc.args)
+		}
+	}
+}
+
+func TestUpRefusesUncappedOrOversizedSandboxWhenMaxTotalMemoryIsSet(t *testing.T) {
+	t.Run("missing memory cap", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmax_total_memory = \"40g\"\n\n")
+		for _, extra := range [][]string{{}, {"--wait"}, {"--plan"}} {
+			argv := append([]string{"up", h.remote.Checkout, "uncapped"}, extra...)
+			h.expect(1, argv...)
+			h.expectStderr("max_total_memory")
+			h.expectStderr("--memory")
+			if h.anyCall("env create") {
+				t.Fatalf("args %v created an uncapped sandbox", extra)
+			}
+		}
+	})
+
+	t.Run("requested memory exceeds budget", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"16g\"\n\n")
+		for _, extra := range [][]string{{"--memory", "24g"}, {"--memory", "24g", "--wait"}, {"--memory", "24g", "--plan"}} {
+			argv := append([]string{"up", h.remote.Checkout, "huge"}, extra...)
+			h.expect(1, argv...)
+			h.expectStderr("24g")
+			h.expectStderr("16g")
+			if h.anyCall("env create") {
+				t.Fatalf("args %v created an oversized sandbox", extra)
+			}
+		}
+	})
+}
+
+func TestUpEnforcesMaxTotalMemoryAcrossRunningStageSandboxesOnly(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"16g\"\n\n")
+
+	h.expect(0, "up", h.remote.Checkout, "alpha", "--memory", "6g")
+	h.expect(0, "up", h.remote.Checkout, "beta", "--memory", "2048m")
+	h.expect(0, "up", h.remote.Checkout, "stopped-big", "--memory", "16g")
+
+	h.sbx.SetSandboxes("stage-alpha\nstage-beta\nplain-sandbox\n")
+	h.sbx.SetStopped("stage-stopped-big\n")
+
+	h.expect(0, "up", h.remote.Checkout, "gamma")
+
+	h.sbx.SetSandboxes("stage-alpha\nstage-beta\nstage-gamma\n")
+	callsBefore := len(h.sbx.Calls())
+	h.expect(1, "up", h.remote.Checkout, "delta", "--memory", "4g")
+	for _, want := range []string{"16g", "4g", "stage-alpha (6g)", "stage-beta (2g)", "stage-gamma (8g)", "--wait"} {
+		h.expectStderr(want)
+	}
+	for _, call := range h.sbx.Calls()[callsBefore:] {
+		if strings.HasPrefix(call, "env create") {
+			t.Fatalf("over-budget up called %q", call)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.task("delta"), "task.json")); !os.IsNotExist(err) {
+		t.Error("over-budget up wrote task.json")
+	}
+}
+
+func TestUpFallsBackToEnvFileMemoryAndRefusesUncappedRunningStageSandboxes(t *testing.T) {
+	t.Run("reads memory from sbxenv.yaml when older task.json lacks memory", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"16g\"\n\n")
+		testutil.WriteFile(t, filepath.Join(h.task("legacy"), "task.json"), `{"slug":"legacy","sandbox":"stage-legacy","repo_dir":"/tmp/src","github_repo":"acme/api","source_repo":"/tmp/repo"}`+"\n")
+		testutil.WriteFile(t, filepath.Join(h.task("legacy"), "sbxenv.yaml"), "schemaVersion: \"1\"\nname: \"stage-legacy\"\nsandboxOptions:\n  memory: \"12g\"\n")
+		h.sbx.SetSandboxes("stage-legacy\n")
+
+		h.expect(1, "up", h.remote.Checkout, "next", "--memory", "8g")
+		h.expectStderr("stage-legacy (12g)")
+		h.expectStderr("16g")
+	})
+
+	t.Run("fails closed when a running stage sandbox has no recorded memory cap", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"4g\"\nmax_total_memory = \"16g\"\n\n")
+		testutil.WriteFile(t, filepath.Join(h.task("unknown"), "task.json"), `{"slug":"unknown","sandbox":"stage-unknown","repo_dir":"/tmp/src","github_repo":"acme/api","source_repo":"/tmp/repo"}`+"\n")
+		testutil.WriteFile(t, filepath.Join(h.task("unknown"), "sbxenv.yaml"), "schemaVersion: \"1\"\nname: \"stage-unknown\"\n")
+		h.sbx.SetSandboxes("stage-unknown\n")
+
+		h.expect(1, "up", h.remote.Checkout, "next")
+		h.expectStderr("stage-unknown")
+		h.expectStderr("no recorded memory cap")
+	})
+
+	t.Run("escapes control characters in untrusted sandbox names", func(t *testing.T) {
+		h := setup(t)
+		writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"4g\"\nmax_total_memory = \"16g\"\n\n")
+		h.sbx.SetListing(`[{"name":"stage-bad\u001b[31m","status":"running"}]`)
+
+		h.expect(1, "up", h.remote.Checkout, "next")
+		if strings.Contains(h.stderr.String(), "\x1b") {
+			t.Fatalf("stderr contains raw escape sequence: %q", h.stderr.String())
+		}
+		h.expectStderr(`\x1b`)
+	})
+}
+
+type notifyWriter struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	needle   string
+	notified bool
+	ch       chan struct{}
+}
+
+func (w *notifyWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	if !w.notified && strings.Contains(w.buf.String(), w.needle) {
+		w.notified = true
+		close(w.ch)
+	}
+	return n, err
+}
+
+func (w *notifyWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestUpWithWaitQueuesUntilRunningSandboxFreesHeadroom(t *testing.T) {
+	setBudgetPollForTest(t, 15*time.Millisecond)
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"12g\"\n\n")
+	h.expect(0, "up", h.remote.Checkout, "busy")
+	h.sbx.SetSandboxes("stage-busy\n")
+
+	stderr := &notifyWriter{needle: "waiting for memory headroom", ch: make(chan struct{})}
+	var stdout bytes.Buffer
+	go func() {
+		<-stderr.ch
+		time.Sleep(45 * time.Millisecond)
+		atomicWriteFile(t, filepath.Join(h.sbx.State, "stopped"), "stage-busy\n")
+		atomicWriteFile(t, filepath.Join(h.sbx.State, "sandboxes"), "")
+	}()
+
+	app := &App{
+		Stdin:                 strings.NewReader(""),
+		Stdout:                &stdout,
+		Stderr:                stderr,
+		FindGh:                func() string { return h.gh },
+		BrokerPID:             func(string) int { return h.brokerPID },
+		SecretsManagerAnswers: func() bool { return h.brokerServesSM },
+		BrokerStart:           func(string) error { return nil },
+		IsTerminal:            func() bool { return false },
+		StdinIsTerminal:       func() bool { return false },
+		ReadSecret:            func() ([]byte, error) { return nil, nil },
+		GitHubAPI:             h.github.api(),
+		HostAWSProfiles:       func() ([]string, error) { return nil, nil },
+	}
+	if code := app.Main([]string{"up", h.remote.Checkout, "queued", "--wait", "--wait-timeout", "5s"}); code != 0 {
+		t.Fatalf("stage up --wait = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if count := strings.Count(stderr.String(), "waiting for memory headroom"); count != 1 {
+		t.Errorf("expected 1 waiting notice on stderr, got %d:\n%s", count, stderr.String())
+	}
+	if !strings.HasPrefix(h.sbx.LastCall(), "env create") {
+		t.Errorf("last call = %q, want env create", h.sbx.LastCall())
+	}
+}
+
+func TestUpWithWaitTimeoutFailsWhenHeadroomDoesNotFreeInTime(t *testing.T) {
+	setBudgetPollForTest(t, 15*time.Millisecond)
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"8g\"\nmax_total_memory = \"12g\"\n\n")
+	h.expect(0, "up", h.remote.Checkout, "busy")
+	h.sbx.SetSandboxes("stage-busy\n")
+
+	h.expect(1, "up", h.remote.Checkout, "queued", "--wait", "--wait-timeout", "60ms")
+	h.expectStderr("timed out waiting for memory headroom")
+	h.expectStderr("stage-busy (8g)")
+}
+
+func TestConcurrentUpCallsRespectMaxTotalMemoryUnderTheHostLock(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\nmemory = \"24g\"\nmax_total_memory = \"40g\"\n\n")
+	h.sbx.TrackCreated()
+	h.sbx.SlowCreate()
+
+	runUp := func(slug string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Stdin:                 strings.NewReader(""),
+			Stdout:                &stdout,
+			Stderr:                &stderr,
+			FindGh:                func() string { return h.gh },
+			BrokerPID:             func(string) int { return h.brokerPID },
+			SecretsManagerAnswers: func() bool { return h.brokerServesSM },
+			BrokerStart:           func(string) error { return nil },
+			IsTerminal:            func() bool { return false },
+			StdinIsTerminal:       func() bool { return false },
+			ReadSecret:            func() ([]byte, error) { return nil, nil },
+			GitHubAPI:             h.github.api(),
+			HostAWSProfiles:       func() ([]string, error) { return nil, nil },
+		}
+		code := app.Main([]string{"up", h.remote.Checkout, slug})
+		return code, stderr.String()
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	stderrs := make([]string, 2)
+	slugs := []string{"first", "second"}
+	for i, slug := range slugs {
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			codes[idx], stderrs[idx] = runUp(name)
+		}(i, slug)
+	}
+	wg.Wait()
+
+	succeeded, failed := 0, 0
+	for i, code := range codes {
+		switch code {
+		case 0:
+			succeeded++
+		case 1:
+			failed++
+			if !strings.Contains(stderrs[i], "max_total_memory") {
+				t.Errorf("%s failed without budget message: %s", slugs[i], stderrs[i])
+			}
+		default:
+			t.Errorf("%s exited %d: %s", slugs[i], code, stderrs[i])
+		}
+	}
+	if succeeded != 1 || failed != 1 {
+		t.Fatalf("concurrent ups: succeeded=%d failed=%d\nfirst (%d): %s\nsecond (%d): %s",
+			succeeded, failed, codes[0], stderrs[0], codes[1], stderrs[1])
+	}
+}
+
+func TestMcpUpInheritsSandboxDefaultsAndFailsFastOverMaxTotalMemory(t *testing.T) {
+	h := setup(t)
+	writeGitHubSetup(t, h.home, "[sandbox]\ncpus = 4\nmemory = \"8g\"\nmax_total_memory = \"12g\"\n\n")
+	d := readyMcp(t, h)
+
+	toolData(t, d.tool("up", map[string]any{"repo": h.remote.Checkout, "slug": "one"}))
+	env := testutil.ReadFile(t, filepath.Join(h.task("one"), "sbxenv.yaml"))
+	if !strings.Contains(env, "cpus: 4") || !strings.Contains(env, `memory: "8g"`) {
+		t.Fatalf("mcp up env lacked [sandbox] defaults:\n%s", env)
+	}
+
+	h.sbx.SetSandboxes("stage-one\n")
+	toolError(t, d.tool("up", map[string]any{"repo": h.remote.Checkout, "slug": "two"}), "max_total_memory")
+}
