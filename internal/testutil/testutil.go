@@ -161,6 +161,15 @@ case "$1 $2" in
   "secret ls") cat "$FAKE_SBX_SECRETS" ;;
   "ls -q") cat "$FAKE_SBX_SANDBOXES" "$FAKE_SBX_STATE/stopped" ;;
   "ls ") printf 'SANDBOX   STATUS\n'; sed 's/$/   running/' "$FAKE_SBX_SANDBOXES"; sed 's/$/   stopped/' "$FAKE_SBX_STATE/stopped" ;;
+  "env create")
+    if [ -f "$FAKE_SBX_STATE/create.slow" ]; then sleep 0.2; fi
+    if [ -f "$FAKE_SBX_STATE/track.created" ]; then
+      for last; do :; done
+      name=$(sed -n 's/^name: "\(.*\)"$/\1/p' "$last/sbxenv.yaml")
+      if [ -n "$name" ] && ! grep -qx "$name" "$FAKE_SBX_SANDBOXES"; then
+        printf '%s\n' "$name" >> "$FAKE_SBX_SANDBOXES"
+      fi
+    fi ;;
   "ls --json")
     if [ -f "$FAKE_SBX_STATE/ls.hang" ]; then sleep 30; fi
     if [ -f "$FAKE_SBX_STATE/listing.json" ]; then cat "$FAKE_SBX_STATE/listing.json"; exit 0; fi
@@ -385,6 +394,14 @@ func (f *FakeSbx) BoxFile(name string) string {
 func (f *FakeSbx) RunExecs() {
 	WriteFile(f.t, filepath.Join(f.State, "exec.run"), "")
 	WriteFile(f.t, filepath.Join(f.State, "sessions.log"), "")
+}
+
+func (f *FakeSbx) TrackCreated() {
+	WriteFile(f.t, filepath.Join(f.State, "track.created"), "")
+}
+
+func (f *FakeSbx) SlowCreate() {
+	WriteFile(f.t, filepath.Join(f.State, "create.slow"), "")
 }
 
 func (f *FakeSbx) Sessions() []string {

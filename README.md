@@ -91,6 +91,7 @@ stage up ~/Code/api fix-login        # sandbox stage-fix-login on a scratch clon
 stage up ~/Code/api fix-login --agent agy --book dotnet  # add an agent or an installed book for one box
 stage up ~/Code/api fix-login --aws-profile staging    # grant an AWS profile to one box and make it the default
 stage up ~/Code/api fix-login --disk 40g  # a 40 GB root disk for one box instead of sbx's 20 GB
+stage up ~/Code/api fix-login --cpus 4 --memory 8g --wait --wait-timeout 10m  # override [sandbox] defaults; wait if [sandbox] max_total_memory is full
 stage up ~/Code/api fix-login --plan # write the env file and show sbx's plan without creating (stops first if approvals are missing)
 stage up ~/Code/api fix-login --allow-global-secrets  # go on although sbx applies its global secrets to every box
 stage shell fix-login                # login shell in the repository; run claude, codex or copilot
@@ -1016,7 +1017,25 @@ protected_paths = ["deploy/", "Makefile"]          # refused like CI files, in a
 warn_missing_trailer = true                        # warn about commits without a Co-authored-by trailer (default false)
 pr_body = "Review against the team checklist."     # replaces the default text after the AI disclosure in a --pr body
 pr_footer = "Generated with an AI coding agent."   # last paragraph of a --pr body
+
+[sandbox]
+cpus = 4                                           # default --cpus for every new sandbox
+memory = "8g"                                      # default --memory (whole megabytes or gigabytes, e.g. 512m or 8g)
+disk = "40g"                                       # default --disk (whole gigabytes)
+max_total_memory = "32g"                           # cap across all running stage sandboxes on this machine
 ```
+
+`[sandbox]` sets machine-wide sizing defaults and an optional host memory budget. Only your own `~/.scoring-stage/config.toml`
+may set `[sandbox]`; a book, `[[repos]]` rule or repository config that sets it is refused. `--cpus`, `--memory` and
+`--disk` on `stage up` override the defaults for one sandbox; `stage mcp`'s `up` tool always uses the defaults and
+cannot raise them. When `max_total_memory` is set, every new sandbox must have a memory cap in whole megabytes or
+gigabytes (from `[sandbox] memory` or `--memory`, such as `512m` or `8g`) that fits within it. `stage up` checks
+headroom behind `~/.scoring-stage/budget.lock`, records a per-slug reservation under `~/.scoring-stage/reservations/`
+while creation runs (so parallel `stage up` calls can create concurrently whenever headroom fits), and sums the
+recorded caps of non-`stopped` `stage-*` sandboxes and active reservations (stopped sandboxes and non-stage sandboxes
+are not counted). If adding the new sandbox would exceed the budget, or if a non-`stopped` `stage-*` sandbox has no
+recorded cap, `stage up` fails fast by default and lists the active sandboxes and their caps. Pass `--wait` to poll
+every 5 seconds and wait indefinitely until headroom opens up, or add `--wait-timeout 10m` to cap the wait.
 
 A book is a directory with a `book.toml`:
 
@@ -1645,6 +1664,12 @@ and what has not been run live yet.
   command is gone. Job output is merged, untrusted stdout and stderr, capped at 1 GiB.
 - **Starting jobs and down are not serialized.** A job started after down's running-job check can lose its output
   when down removes the task. Do not start new jobs while removing their sandbox.
+- **`[sandbox] max_total_memory` budgets non-stopped `stage-*` caps only.** It counts the configured memory cap of each
+  `stage-*` sandbox whose status is not `stopped` rather than live memory use, and does not account for stopped
+  sandboxes (which sbx can restart on `stage exec` or `stage shell`), non-stage sbx sandboxes, or other host processes.
+  When a non-stopped `stage-*` sandbox has no recorded cap in its `task.json` or `sbxenv.yaml`, admission fails closed
+  (or waits with `--wait` until it stops or is removed). `[sandbox]` defaults and budget admission have run only against
+  fakes.
 - **The protected-path check does not see an older version restored.** `ship` checks what the sandbox's commits
   change from where they meet the branch on GitHub. A commit built on an older commit of that branch keeps the
   workflow files as they were there, which a push of the new branch then runs, without a change for `ship` to refuse.

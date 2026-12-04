@@ -84,6 +84,7 @@ type Task struct {
 	GitConfig  string   `json:"git_config,omitempty"`
 	Takes      []string `json:"takes,omitempty"`
 	BaseBranch string   `json:"base_branch,omitempty"`
+	Memory     string   `json:"memory,omitempty"`
 	Ships      []Ship   `json:"ships,omitempty"`
 }
 
@@ -524,7 +525,7 @@ func (a *App) cmdSetup(args []string, home string) (int, error) {
 }
 
 func (a *App) cmdUp(args []string, home string) (int, error) {
-	fs := a.newFlags("up", "<repo> <slug> [--agent NAME]... [--book NAME|DIR]... [--aws-profile NAME] [--base B] [--cpus N] [--memory M] [--disk SIZE] [--allow-global-policy] [--allow-global-secrets] [--plan]")
+	fs := a.newFlags("up", "<repo> <slug> [--agent NAME]... [--book NAME|DIR]... [--aws-profile NAME] [--base B] [--cpus N] [--memory M] [--disk SIZE] [--wait] [--wait-timeout D] [--allow-global-policy] [--allow-global-secrets] [--plan]")
 	base := fs.String("base", "", "branch to start from (default: the repository's default branch)")
 	var agentFlags, books stringList
 	fs.Var(&agentFlags, "agent", "add an agent: "+strings.Join(config.AgentNames(home), ", ")+", or a kit reference (repeatable)")
@@ -533,6 +534,8 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	cpus := fs.intFlag("cpus", "CPUs for the sandbox")
 	memory := fs.String("memory", "", "memory for the sandbox, such as 16g")
 	disk := fs.String("disk", "", "size of the sandbox's root disk, such as 40g")
+	waitBudget := fs.Bool("wait", false, "wait indefinitely (polling every 5s) for memory headroom when [sandbox] max_total_memory would be exceeded, unless --wait-timeout is set")
+	waitTimeoutFlag := fs.String("wait-timeout", "", "maximum time to wait with --wait, such as 10m")
 	allowGlobal := fs.Bool("allow-global-policy", false, "continue even if the global sbx policy has allow rules")
 	allowSecrets := fs.Bool("allow-global-secrets", false, "continue even though sbx applies its global secrets to this sandbox")
 	approveRepoConfig := fs.Bool("approve-repo-config", false, "approve, and remember, the kits and books the repository's config asks for")
@@ -541,8 +544,20 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if *disk != "" && !rootDiskSize.MatchString(*disk) {
-		return 0, &usageError{"argument --disk: give the root disk's size in whole gigabytes, such as 40g, not " + strconv.QuoteToASCII(*disk)}
+	if *disk != "" {
+		if err := config.CheckDiskSize(*disk); err != nil {
+			return 0, &usageError{"argument --disk: " + err.Error()}
+		}
+	}
+	var waitTimeout time.Duration
+	if *waitTimeoutFlag != "" {
+		if !*waitBudget {
+			return 0, &usageError{"argument --wait-timeout requires --wait"}
+		}
+		waitTimeout, err = time.ParseDuration(*waitTimeoutFlag)
+		if err != nil || waitTimeout <= 0 {
+			return 0, &usageError{"argument --wait-timeout: give a positive duration such as 10m, not " + strconv.QuoteToASCII(*waitTimeoutFlag)}
+		}
 	}
 	if _, err := sbx.RequireVersion(); err != nil {
 		return 0, err
@@ -605,11 +620,40 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 			return 0, err
 		}
 		if existing[sandbox] {
-			return 0, errorf("sandbox %s already exists. stage up does not change a sandbox that exists: it keeps the secrets, bindings, kits and gear it was created with, "+
-				"so a changed login on your machine does not reach it by itself.\n"+
-				"  For a changed login, `stage secrets refresh %s` has sbx run the sandbox's secret commands again; the sandbox keeps its files.\n"+
-				"  For anything else, keep what you need with `stage take %s` and run `stage down %s`, then `stage up` again; "+
-				"the new sandbox starts from your repository, not from this one's files", sandbox, slug, slug, slug)
+			return 0, existingSandboxError(sandbox, slug)
+		}
+	}
+
+	effectiveCPUs := *cpus
+	if effectiveCPUs == nil {
+		effectiveCPUs = settings.Sandbox.CPUs
+	}
+	effectiveMemory := *memory
+	var effectiveMemoryBytes int64
+	if effectiveMemory == "" {
+		effectiveMemory = settings.Sandbox.Memory
+		effectiveMemoryBytes = settings.Sandbox.MemoryBytes
+	}
+	effectiveDisk := *disk
+	if effectiveDisk == "" {
+		effectiveDisk = settings.Sandbox.Disk
+	}
+	if settings.Sandbox.MaxTotalMemoryBytes > 0 {
+		if *memory != "" {
+			normalized, bytes, err := config.ParseMemory(*memory)
+			if err != nil {
+				return 0, errorf("argument --memory: with [sandbox] max_total_memory (%s), %v", settings.Sandbox.MaxTotalMemory, err)
+			}
+			effectiveMemory = normalized
+			effectiveMemoryBytes = bytes
+		}
+		if effectiveMemoryBytes == 0 {
+			return 0, errorf("[sandbox] max_total_memory is %s, so every sandbox needs a memory cap; set memory under [sandbox] in %s or pass --memory",
+				settings.Sandbox.MaxTotalMemory, filepath.Join(home, "config.toml"))
+		}
+		if effectiveMemoryBytes > settings.Sandbox.MaxTotalMemoryBytes {
+			return 0, errorf("requested memory (%s) exceeds [sandbox] max_total_memory (%s)",
+				effectiveMemory, settings.Sandbox.MaxTotalMemory)
 		}
 	}
 
@@ -674,6 +718,15 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 	}
 	defer carry.Close()
 
+	unlockBudget := func() {}
+	if !*plan && settings.Sandbox.MaxTotalMemoryBytes > 0 {
+		unlockBudget, err = a.acquireMemoryBudget(home, slug, sandbox, effectiveMemoryBytes, settings.Sandbox.MaxTotalMemoryBytes, *waitBudget, waitTimeout)
+		if err != nil {
+			return 0, err
+		}
+		defer unlockBudget()
+	}
+
 	needsBroker := len(composition.AWSProfiles) > 0 || len(composition.AWSSecretsManager) > 0
 	if !*plan && len(composition.AWSSecretsManager) > 0 {
 		if pid := a.BrokerPID(home); pid != 0 && !a.secretsManagerAnswers() {
@@ -702,12 +755,12 @@ func (a *App) cmdUp(args []string, home string) (int, error) {
 		return 0, err
 	}
 
-	env := envfile.Build(composition, sandbox, directory, envfile.Options{CPUs: *cpus, Memory: *memory, RootSize: *disk})
+	env := envfile.Build(composition, sandbox, directory, envfile.Options{CPUs: effectiveCPUs, Memory: effectiveMemory, RootSize: effectiveDisk})
 	envPath, err := envfile.Write(env, directory)
 	if err != nil {
 		return 0, err
 	}
-	task := Task{Slug: slug, Sandbox: sandbox, RepoDir: config.Resolve(scratch), GitHubRepo: github, SourceRepo: repo, Agents: composition.Agents, Takes: composition.Takes, BaseBranch: branch}
+	task := Task{Slug: slug, Sandbox: sandbox, RepoDir: config.Resolve(scratch), GitHubRepo: github, SourceRepo: repo, Agents: composition.Agents, Takes: composition.Takes, BaseBranch: branch, Memory: effectiveMemory}
 	_, recordErr := os.Lstat(filepath.Join(directory, "task.json"))
 	if earlier, err := loadTask(home, slug); err == nil {
 		task.Ships = earlier.Ships
