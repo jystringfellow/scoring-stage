@@ -352,6 +352,56 @@ func TestConfigFingerprintIgnoresTheCurrentSbxRemoteWhenTheSandboxStops(t *testi
 	}
 }
 
+func TestConfigFingerprintIgnoresSbxRemoteSettingsInAnyOrder(t *testing.T) {
+	stopped := fingerprintWithConfig(t, "stage-fix", baseConfig)
+	for name, remote := range map[string]string{
+		"loopback":    sbxRemote("stage-fix", "49207"),
+		"upload-pack": currentSbxRemote(t, "stage-fix"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			header, body, _ := strings.Cut(remote, "\n")
+			lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+			var checkOrders func(int)
+			checkOrders = func(i int) {
+				if i == len(lines) {
+					config := baseConfig + header + "\n" + strings.Join(lines, "\n") + "\n"
+					if got := fingerprintWithConfig(t, "stage-fix", config); got != stopped {
+						t.Errorf("fingerprint changed for order %q", lines)
+					}
+					return
+				}
+				for j := i; j < len(lines); j++ {
+					lines[i], lines[j] = lines[j], lines[i]
+					checkOrders(i + 1)
+					lines[i], lines[j] = lines[j], lines[i]
+				}
+			}
+			checkOrders(0)
+		})
+	}
+}
+
+func TestConfigFingerprintKeepsTheExactBytesOfIncompleteOrDuplicateRemoteSettings(t *testing.T) {
+	for name, remote := range map[string]string{
+		"loopback":    sbxRemote("stage-fix", "49207"),
+		"upload-pack": currentSbxRemote(t, "stage-fix"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetch := "\tfetch = +refs/heads/*:refs/sandboxes/stage-fix/*\n"
+			for _, changed := range []string{
+				strings.Replace(remote, fetch, "", 1),
+				strings.Replace(remote, fetch, "\tfetch = +refs/heads/*:refs/remotes/sandbox-stage-fix/*\n", 1),
+				remote + fetch,
+			} {
+				config := baseConfig + changed
+				if got, whole := fingerprintWithConfig(t, "stage-fix", config), fingerprintWithConfig(t, "", config); got != whole {
+					t.Error("fingerprint normalized incomplete or duplicate remote settings")
+				}
+			}
+		})
+	}
+}
+
 func TestConfigFingerprintKeepsChangesToTheCurrentSbxRemote(t *testing.T) {
 	remote := currentSbxRemote(t, "stage-fix")
 	stopped := fingerprintWithConfig(t, "stage-fix", baseConfig)
