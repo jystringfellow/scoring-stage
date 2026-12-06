@@ -295,10 +295,31 @@ func withoutSbxRemote(config []byte, sandbox string) []byte {
 			end++
 		}
 		body := lines[start+1 : end]
-		if len(body) == 3 && sbxRemoteURL.MatchString(strings.TrimSuffix(body[0], "\n")) && body[1] == want[0] && body[2] == want[1] {
+		if (len(body) == 3 && sbxRemoteURL.MatchString(strings.TrimSuffix(body[0], "\n")) && body[1] == want[0] && body[2] == want[1]) || currentSbxRemoteMatches(body, sandbox, want) {
 			return []byte(strings.Join(append(lines[:start:start], lines[end:]...), ""))
 		}
 		return config
 	}
 	return config
+}
+
+func currentSbxRemoteMatches(body []string, sandbox string, fetch []string) bool {
+	if len(body) != 4 || body[0] != "\turl = /sandbox/"+sandbox+"\n" || body[1] != fetch[0] || body[3] != fetch[1] {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return false
+	}
+	binary, err := exec.LookPath("sbx")
+	if err != nil || !filepath.IsAbs(binary) {
+		return false
+	}
+	socket := filepath.Join(home, ".sbx", "run", "d", "sandboxd.sock")
+	for _, value := range []string{socket, binary, sandbox} {
+		if strings.ContainsAny(value, "'\"\\\r\n\x00") {
+			return false
+		}
+	}
+	return body[2] == "\tuploadpack = env -u DOCKER_SANDBOXES_APP_NAME DOCKER_SANDBOXES_API='"+socket+"' '"+binary+"' upload-pack '"+sandbox+"'\n"
 }
