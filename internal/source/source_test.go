@@ -332,6 +332,97 @@ func TestConfigFingerprintKeepsASandboxRemoteThatSbxDidNotWrite(t *testing.T) {
 	}
 }
 
+func currentSbxRemote(t *testing.T, sandbox string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	fake := testutil.NewFakeSbx(t)
+	return "[remote \"sandbox-" + sandbox + "\"]\n" +
+		"\turl = /sandbox/" + sandbox + "\n" +
+		"\tfetch = +refs/heads/*:refs/remotes/sandbox-" + sandbox + "/*\n" +
+		"\tuploadpack = env -u DOCKER_SANDBOXES_APP_NAME DOCKER_SANDBOXES_API='" + filepath.Join(home, ".sbx", "run", "d", "sandboxd.sock") + "' '" + filepath.Join(fake.Bin, "sbx") + "' upload-pack '" + sandbox + "'\n" +
+		"\tfetch = +refs/heads/*:refs/sandboxes/" + sandbox + "/*\n"
+}
+
+func TestConfigFingerprintIgnoresTheCurrentSbxRemoteWhenTheSandboxStops(t *testing.T) {
+	remote := currentSbxRemote(t, "stage-fix")
+	running := fingerprintWithConfig(t, "stage-fix", baseConfig+remote)
+	if stopped := fingerprintWithConfig(t, "stage-fix", baseConfig); stopped != running {
+		t.Fatal("the fingerprint changed when sbx removed its remote")
+	}
+}
+
+func TestConfigFingerprintIgnoresSbxRemoteSettingsInAnyOrder(t *testing.T) {
+	stopped := fingerprintWithConfig(t, "stage-fix", baseConfig)
+	for name, remote := range map[string]string{
+		"loopback":    sbxRemote("stage-fix", "49207"),
+		"upload-pack": currentSbxRemote(t, "stage-fix"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			header, body, _ := strings.Cut(remote, "\n")
+			lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+			var checkOrders func(int)
+			checkOrders = func(i int) {
+				if i == len(lines) {
+					config := baseConfig + header + "\n" + strings.Join(lines, "\n") + "\n"
+					if got := fingerprintWithConfig(t, "stage-fix", config); got != stopped {
+						t.Errorf("fingerprint changed for order %q", lines)
+					}
+					return
+				}
+				for j := i; j < len(lines); j++ {
+					lines[i], lines[j] = lines[j], lines[i]
+					checkOrders(i + 1)
+					lines[i], lines[j] = lines[j], lines[i]
+				}
+			}
+			checkOrders(0)
+		})
+	}
+}
+
+func TestConfigFingerprintKeepsTheExactBytesOfIncompleteOrDuplicateRemoteSettings(t *testing.T) {
+	for name, remote := range map[string]string{
+		"loopback":    sbxRemote("stage-fix", "49207"),
+		"upload-pack": currentSbxRemote(t, "stage-fix"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetch := "\tfetch = +refs/heads/*:refs/sandboxes/stage-fix/*\n"
+			for _, changed := range []string{
+				strings.Replace(remote, fetch, "", 1),
+				strings.Replace(remote, fetch, "\tfetch = +refs/heads/*:refs/remotes/sandbox-stage-fix/*\n", 1),
+				remote + fetch,
+			} {
+				config := baseConfig + changed
+				if got, whole := fingerprintWithConfig(t, "stage-fix", config), fingerprintWithConfig(t, "", config); got != whole {
+					t.Error("fingerprint normalized incomplete or duplicate remote settings")
+				}
+			}
+		})
+	}
+}
+
+func TestConfigFingerprintKeepsChangesToTheCurrentSbxRemote(t *testing.T) {
+	remote := currentSbxRemote(t, "stage-fix")
+	stopped := fingerprintWithConfig(t, "stage-fix", baseConfig)
+	for name, changed := range map[string]string{
+		"URL":               strings.Replace(remote, "/sandbox/stage-fix", "/sandbox/stage-other", 1),
+		"socket":            strings.Replace(remote, "sandboxd.sock", "other.sock", 1),
+		"executable":        strings.Replace(remote, "/sbx'", "/other'", 1),
+		"sandbox argument":  strings.Replace(remote, "upload-pack 'stage-fix'", "upload-pack 'stage-other'", 1),
+		"command arguments": strings.Replace(remote, "upload-pack 'stage-fix'", "upload-pack 'stage-fix' --extra", 1),
+		"fetch destination": strings.Replace(remote, "refs/sandboxes/stage-fix/*", "refs/heads/*", 1),
+		"extra setting":     remote + "\tpushurl = https://example.com/other\n",
+		"duplicate remote":  remote + remote,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := fingerprintWithConfig(t, "stage-fix", baseConfig+changed); got == stopped {
+				t.Fatal("the fingerprint ignored modified sbx metadata")
+			}
+		})
+	}
+}
+
 func TestConfigFingerprintWithoutASandboxHashesTheWholeConfig(t *testing.T) {
 	stopped := fingerprintWithConfig(t, "", baseConfig)
 	if got := fingerprintWithConfig(t, "", baseConfig+sbxRemote("", "49207")); got == stopped {

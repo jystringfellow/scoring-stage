@@ -271,7 +271,7 @@ func ConfigFingerprint(repo, sandbox string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-var sbxRemoteURL = regexp.MustCompile(`^\turl = git://127\.0\.0\.1:[0-9]{1,5}/src$`)
+var sbxRemoteURL = regexp.MustCompile(`^\turl = git://127\.0\.0\.1:[0-9]{1,5}/src\n$`)
 
 func withoutSbxRemote(config []byte, sandbox string) []byte {
 	if sandbox == "" {
@@ -282,10 +282,6 @@ func withoutSbxRemote(config []byte, sandbox string) []byte {
 		lines = lines[:len(lines)-1]
 	}
 	header := "[remote \"sandbox-" + sandbox + "\"]\n"
-	want := []string{
-		"\tfetch = +refs/heads/*:refs/remotes/sandbox-" + sandbox + "/*\n",
-		"\tfetch = +refs/heads/*:refs/sandboxes/" + sandbox + "/*\n",
-	}
 	for start, line := range lines {
 		if line != header {
 			continue
@@ -294,11 +290,44 @@ func withoutSbxRemote(config []byte, sandbox string) []byte {
 		for end < len(lines) && !strings.HasPrefix(lines[end], "[") {
 			end++
 		}
-		body := lines[start+1 : end]
-		if len(body) == 3 && sbxRemoteURL.MatchString(strings.TrimSuffix(body[0], "\n")) && body[1] == want[0] && body[2] == want[1] {
+		if sbxRemoteMatches(lines[start+1:end], sandbox) {
 			return []byte(strings.Join(append(lines[:start:start], lines[end:]...), ""))
 		}
 		return config
 	}
 	return config
+}
+
+func sbxRemoteMatches(body []string, sandbox string) bool {
+	if len(body) != 3 && len(body) != 4 {
+		return false
+	}
+	lines := append([]string(nil), body...)
+	sort.Strings(lines)
+	if lines[0] != "\tfetch = +refs/heads/*:refs/remotes/sandbox-"+sandbox+"/*\n" ||
+		lines[1] != "\tfetch = +refs/heads/*:refs/sandboxes/"+sandbox+"/*\n" {
+		return false
+	}
+	if len(lines) == 3 {
+		return sbxRemoteURL.MatchString(lines[2])
+	}
+	return lines[3] == "\turl = /sandbox/"+sandbox+"\n" && currentSbxUploadPackMatches(lines[2], sandbox)
+}
+
+func currentSbxUploadPackMatches(line, sandbox string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return false
+	}
+	binary, err := exec.LookPath("sbx")
+	if err != nil || !filepath.IsAbs(binary) {
+		return false
+	}
+	socket := filepath.Join(home, ".sbx", "run", "d", "sandboxd.sock")
+	for _, value := range []string{socket, binary, sandbox} {
+		if strings.ContainsAny(value, "'\"\\\r\n\x00") {
+			return false
+		}
+	}
+	return line == "\tuploadpack = env -u DOCKER_SANDBOXES_APP_NAME DOCKER_SANDBOXES_API='"+socket+"' '"+binary+"' upload-pack '"+sandbox+"'\n"
 }
