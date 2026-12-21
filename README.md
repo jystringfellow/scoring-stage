@@ -1504,16 +1504,18 @@ itself should be local-only or mixed:
   (see [Limitations](#limitations)); do not combine both books in one sandbox, since `claude-ollama`'s
   `/v1/**` deny wins.
 
-With `books/claude-ollama`, a host-wide deny for Anthropic's domains blocks `claude-mixin`'s own
-provisioning, so non-`/v1` paths that `claude-mixin` allows remain reachable (see
-[Limitations](#limitations)). If you also want stage to omit the `anthropic` binding from a
-`claude-ollama` sandbox's env file (for example on a machine with no Anthropic login), clear it on the
-agent in your own config:
+With `books/claude-ollama`, the kit's `/v1/**` deny refuses Anthropic API calls at the proxy, while a
+host-wide deny for Anthropic's domains would block `claude-mixin`'s own provisioning, so non-`/v1` paths
+that `claude-mixin` allows remain reachable (see [Limitations](#limitations)). On a machine with no
+Anthropic login where you also want stage to omit the `anthropic` binding from new env files alongside
+`books/claude-ollama`, pair the book with an empty `bindings` override in your own config:
 
 ```toml
+books = ["github.com/jystringfellow/scoring-stage//books/claude-ollama@v0.1.0"]
+
 [agent.claude]
-kit = "docker.io/sbx/claude-mixin:2.1.319"   # the built-in kit, pinned as in the agent table
-bindings = {}                                  # omit the anthropic binding from new env files
+kit = "docker.io/sbx/claude-mixin:2.1.319"   # keeps claude-mixin; claude-ollama denies Anthropic /v1/**
+bindings = {}                                  # omits anthropic from new env files; does not alter egress
 ```
 
 Clearing `bindings` stops stage from writing the binding for new sandboxes; a binding an earlier

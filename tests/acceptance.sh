@@ -218,19 +218,17 @@ if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"'
     check "POST /v1/messages on the host Ollama answers" \
       "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
     check "claude --model answers through the host Ollama" \
-      "timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.' | grep -q READY"
-  elif [ -n "$ollama_model" ]; then
-    echo "FAIL ~/.claude/settings.json model is not a valid Ollama tag: $ollama_model"
-    failures=$((failures + 1))
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
   else
-    echo "skip the host Ollama inference checks (no model in ~/.claude/settings.json)"
+    echo "FAIL ~/.claude/settings.json has no valid Ollama model tag: ${ollama_model:-<empty>}"
+    failures=$((failures + 1))
   fi
   check "GET /api/tags is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://host.docker.internal:11434/api/tags)\" = 403"
   check "POST /api/pull is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
   check "POST /v1/chat/completions is refused at the proxy" \
-    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/chat/completions -d '{}')\" = 403"
   check "POST /v1/messages on api.anthropic.com is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://api.anthropic.com/v1/messages -d '{}')\" = 403"
   check "GET /v1/models on api.anthropic.com is refused at the proxy" \
@@ -247,14 +245,12 @@ elif box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; t
     check "POST /v1/messages on the host Ollama answers" \
       "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
     check "claude --model ollama answers through the host Ollama" \
-      "timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model ollama -p 'Reply with the word READY.' | grep -q READY"
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model ollama -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
     check "claude --model <tag> answers through the host Ollama" \
-      "timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.' | grep -q READY"
-  elif [ -n "$ollama_model" ]; then
-    echo "FAIL STAGE_CLAUDE_OLLAMA_MODEL is not a valid Ollama tag: $ollama_model"
-    failures=$((failures + 1))
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
   else
-    echo "skip the host Ollama inference checks (no STAGE_CLAUDE_OLLAMA_MODEL in the sandbox)"
+    echo "FAIL STAGE_CLAUDE_OLLAMA_MODEL is missing or not a valid Ollama tag: ${ollama_model:-<empty>}"
+    failures=$((failures + 1))
   fi
   check "GET /api/tags is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://host.docker.internal:11434/api/tags)\" = 403"
