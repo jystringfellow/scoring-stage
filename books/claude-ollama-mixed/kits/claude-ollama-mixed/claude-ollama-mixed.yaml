@@ -124,7 +124,11 @@ capabilities:
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
                 ):
                     tier_val = clean.get(tier_key)
-                    if tier_val is not None and (tier_val == routed_model or not is_anthropic_model(tier_val)):
+                    if tier_val is not None and (
+                        routed_model is None
+                        or tier_val == routed_model
+                        or not is_anthropic_model(tier_val)
+                    ):
                         clean.pop(tier_key, None)
                 if (set_nonessential or not routed) and clean.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") == "1":
                     clean.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)

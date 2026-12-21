@@ -459,28 +459,30 @@ print(json.dumps({"args": sys.argv[1:], "env": captured_env}))
 		}
 	}
 
-	strippedMarkersEnv := append([]string{}, baseEnv...)
-	strippedMarkersEnv = append(strippedMarkersEnv,
-		"ANTHROPIC_BASE_URL=http://host.docker.internal:11434",
-		"ANTHROPIC_API_KEY=ollama",
-		"ANTHROPIC_AUTH_TOKEN=ollama",
-		"ANTHROPIC_DEFAULT_OPUS_MODEL=gemma4:e4b",
-		"ANTHROPIC_DEFAULT_SONNET_MODEL=gemma4:e4b",
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL=gemma4:e4b",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-	)
-	gotFromStripped := invokeWithEnv(strippedMarkersEnv, "--model", "haiku", "-p", "nested")
-	for _, forbidden := range []string{
-		"ANTHROPIC_BASE_URL",
-		"ANTHROPIC_API_KEY",
-		"ANTHROPIC_AUTH_TOKEN",
-		"ANTHROPIC_DEFAULT_OPUS_MODEL",
-		"ANTHROPIC_DEFAULT_SONNET_MODEL",
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-	} {
-		if val, present := gotFromStripped.Env[forbidden]; present {
-			t.Errorf("nested call without STAGE_CLAUDE_OLLAMA_* markers retained %s=%q", forbidden, val)
+	for _, strippedModel := range []string{"gemma4:e4b", "claude-local"} {
+		strippedMarkersEnv := append([]string{}, baseEnv...)
+		strippedMarkersEnv = append(strippedMarkersEnv,
+			"ANTHROPIC_BASE_URL=http://host.docker.internal:11434",
+			"ANTHROPIC_API_KEY=ollama",
+			"ANTHROPIC_AUTH_TOKEN=ollama",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL="+strippedModel,
+			"ANTHROPIC_DEFAULT_SONNET_MODEL="+strippedModel,
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL="+strippedModel,
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		)
+		gotFromStripped := invokeWithEnv(strippedMarkersEnv, "--model", "haiku", "-p", "nested")
+		for _, forbidden := range []string{
+			"ANTHROPIC_BASE_URL",
+			"ANTHROPIC_API_KEY",
+			"ANTHROPIC_AUTH_TOKEN",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL",
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+		} {
+			if val, present := gotFromStripped.Env[forbidden]; present {
+				t.Errorf("nested call without STAGE_CLAUDE_OLLAMA_* markers for %q retained %s=%q", strippedModel, forbidden, val)
+			}
 		}
 	}
 
