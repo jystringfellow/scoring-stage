@@ -886,3 +886,45 @@ Checked across three sandboxes:
   `api.anthropic.com/v1/models` and `platform.claude.com/v1/messages`.
 - Not checked: fetching `books/claude-ollama` by GitHub tag reference, or a multi-round `km run` ensemble using a
   larger coding model in Ollama.
+
+## 2026-12-21: the claude-ollama-mixed book running frontier Anthropic and host Ollama side by side
+
+- **sbx:** 0.55.0 (`4e3a1998da25`), macOS; Ollama 0.40.23 listening on `127.0.0.1:11434` only, with `llama3.2:1b` pulled.
+- **stage:** branch `feat/ollama-book` on top of `26f4ff3` plus `books/claude-ollama-mixed`, built to a temporary
+  binary. Temporary `STAGE_HOME` under `/tmp` with `agents = ["claude", "codex", "agy"]` (default `claude` binding kept
+  intact so `anthropic` OAuth was bound), `[github] mode = "none"`,
+  `[secrets.copilot] command = "echo stage-probe-dummy"`, and `books/claude-ollama-mixed` by path with
+  `args = {"claude-ollama-mixed" = {model = "llama3.2:1b"}}` on this repository (`--approve-repo-config
+  --allow-global-secrets`).
+- **Credentials:** real global `anthropic` OAuth secret (one 1-word Haiku prompt sent to confirm frontier `claude`
+  routing); `github` off and `copilot` dummy.
+- **Shared state:** `~/.config/sbx/credentials.yaml` was copied beforehand (sha256
+  `4998c033b4b70e066939e87ed0f223fea6dee62917823758bc7a58e2ce021008`) and had the same sha256 afterwards. Both probe
+  sandboxes were removed with `stage down`, leaving the machine's nine stopped sandboxes unchanged.
+
+Checked across two sandboxes:
+
+- **`lifecycle@1` `files:` rejected `/usr/local/libexec/...` at kit apply.** Sandbox 1 declared the wrapper under
+  `files:` at `/usr/local/libexec/stage-claude-ollama-mixed` and failed during `writing 1 init file` before creating
+  the sandbox. Sandbox 2 wrote `/usr/local/share/stage/claude-ollama-mixed` (`0755`, owned by `root`) in an `install`
+  step (`user: "0"`) and symlinked `/usr/local/bin/claude` to it once in `startup` (`user: "0"`, moving the original
+  `/usr/local/bin/claude` to `/usr/local/bin/claude.stage-real` and recording that path in
+  `/usr/local/share/stage/claude-ollama-real-path`). Sandbox 2 came up cleanly.
+- **`~/.claude/settings.json` stayed untouched for frontier Claude.** After `stage up`, `~/.claude/settings.json`
+  held only `claude-mixin`'s own keys (`hooks`, `statusLine`, `permissions`, `bypassPermissionsModeAccepted`,
+  `skipDangerousModePermissionPrompt`, `alwaysThinkingEnabled`, `themeId`) with no `ANTHROPIC_BASE_URL` override.
+- **Frontier Anthropic and local Ollama `claude` invocations both succeeded in the same sandbox.**
+  - `claude --model haiku -p ...` routed to `api.anthropic.com:443` through sbx's host-held Anthropic OAuth and
+    replied `FRONTIER`.
+  - `claude --model ollama -p ...` resolved `ollama` to `STAGE_CLAUDE_OLLAMA_MODEL` (`llama3.2:1b`), routed to
+    `http://host.docker.internal:11434/v1/messages` with the `Read` tool enabled and replied `LOCAL.`.
+  - `claude --model llama3.2:1b -p ...` routed to `http://host.docker.internal:11434/v1/messages` and replied
+    `TAGGED`.
+  - `sbx policy log` recorded allowed requests to both `api.anthropic.com:443` and `localhost:11434`, and blocked
+    requests on `localhost:11434` for `/api/tags`, `/api/pull` and `/v1/chat/completions`.
+- **`tests/acceptance.sh`** passed all 25 checks (`failures: 0`), including the secret scan (59,778 strings, all
+  canaries found), wrapper and untouched-settings checks, `claude --model ollama` and `claude --model <tag>` through
+  host Ollama, `403` refusals on Ollama's `/api/*` and `/v1/chat/completions`, and `api.anthropic.com` remaining
+  reachable (`!= 403`).
+- Not checked: fetching `books/claude-ollama-mixed` by GitHub tag reference, or a full multi-chair `km run` mixing
+  frontier `claude` and `claude_code:km-claude:ollama` chairs.

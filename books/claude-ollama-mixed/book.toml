@@ -1,0 +1,3 @@
+name = "claude-ollama-mixed"
+description = "Claude Code routed per invocation between Anthropic and Ollama on the host: adds runtime access to POST /v1/messages on localhost:11434 while keeping claude-mixin's Anthropic egress and credentials active, and wraps claude so Anthropic models use Anthropic while --model ollama (or a local Ollama tag) uses http://host.docker.internal:11434. No install egress, no secrets and no bindings of its own; pull a tool-capable model on the host first, or use claude-ollama when Anthropic /v1/** must be blocked at the proxy."
+kits = ["./kits/claude-ollama-mixed"]

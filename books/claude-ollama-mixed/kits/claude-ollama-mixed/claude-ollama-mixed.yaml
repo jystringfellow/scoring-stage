@@ -1,0 +1,201 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: Claude Code mixed Anthropic and host Ollama
+description: >-
+  Claude Code routed per invocation between Anthropic and Ollama on the host.
+  Adds runtime access to POST /v1/messages on localhost:11434, the host
+  inference endpoint that sbx matches as host.docker.internal, leaving
+  Ollama's native /api endpoints unreachable, while keeping claude-mixin's
+  Anthropic egress and credentials active so frontier Claude sessions and
+  local Ollama sessions can run side by side in one sandbox. Startup wraps
+  claude while leaving ~/.claude/settings.json untouched: invocations with no
+  --model or an Anthropic model use Anthropic, and invocations with --model
+  ollama (resolved to the model argument) or a non-Anthropic Ollama tag use
+  http://host.docker.internal:11434. No install egress, no secrets and no
+  bindings of its own. Pull a tool-capable model on the host first; use the
+  claude-ollama book instead when Anthropic /v1/** must be denied at the
+  proxy.
+
+args:
+  model:
+    default: "llama3.2"
+    pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
+    description: Default tool-capable Ollama model tag used when claude is launched with --model ollama, such as llama3.2 or gemma4:e4b
+    env: STAGE_CLAUDE_OLLAMA_MODEL
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@2
+    config:
+      runtime:
+        allow:
+          - hosts: ["localhost:11434"]
+            methods: [POST]
+            paths: ["/v1/messages"]
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            mkdir -p /usr/local/share/stage
+            cat > /usr/local/share/stage/claude-ollama-mixed <<'PY'
+            #!/usr/bin/env python3
+            import json
+            import os
+            import re
+            import sys
+
+            RECORD_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-ollama-real-path")
+            TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+            CONTEXT_SUFFIX = re.compile(r"\[[0-9]+m\]$")
+            ANTHROPIC_ALIASES = {"default", "opus", "sonnet", "haiku", "fable", "opusplan"}
+            SUBCOMMANDS = {
+                "accept-program", "agents", "attach", "auth", "auto-mode", "doctor",
+                "gateway", "import", "install", "logs", "mcp", "plugin", "plugins",
+                "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview",
+                "update", "upgrade",
+            }
+            VALUE_FLAGS = {
+                "--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file",
+                "--autocompact", "--effort", "--fallback-model", "--input-format",
+                "--json-schema", "--max-budget-usd", "-n", "--name", "--output-format",
+                "--permission-mode", "--permission-prompt-tool", "--permission-prompts",
+                "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix",
+                "--session-id", "--setting-sources", "--settings", "--system-prompt",
+                "--system-prompt-file", "--system-prompt-snapshot",
+            }
+
+
+            def is_anthropic_model(raw: str) -> bool:
+                lower = raw.strip().lower()
+                if not lower:
+                    return True
+                if lower == "ollama" or lower.startswith("ollama:") or lower.startswith("ollama/"):
+                    return False
+                base = CONTEXT_SUFFIX.sub("", lower)
+                if base in ANTHROPIC_ALIASES:
+                    return True
+                return (
+                    base.startswith("claude-")
+                    or base.startswith("claude@")
+                    or base.startswith("anthropic.")
+                    or ":anthropic." in base
+                )
+
+
+            def resolve_ollama_model(raw: str) -> str:
+                stripped = raw.strip()
+                lower = stripped.lower()
+                if lower == "ollama":
+                    return os.environ.get("STAGE_CLAUDE_OLLAMA_MODEL") or "llama3.2"
+                if lower.startswith("ollama:") or lower.startswith("ollama/"):
+                    return stripped[7:]
+                return stripped
+
+
+            def main() -> None:
+                with open(RECORD_PATH, encoding="utf-8") as handle:
+                    real_claude = handle.read().strip()
+
+                args = list(sys.argv[1:])
+                model_value = None
+                model_slot = None
+                has_settings_flag = False
+
+                i = 0
+                saw_positional = False
+                while i < len(args):
+                    token = args[i]
+                    if token == "--":
+                        break
+                    if not token.startswith("-") or token == "-":
+                        if not saw_positional and token in SUBCOMMANDS:
+                            break
+                        saw_positional = True
+                        i += 1
+                        continue
+                    if token == "--settings" or token.startswith("--settings="):
+                        has_settings_flag = True
+                    if token == "--model":
+                        if i + 1 < len(args):
+                            model_value = args[i + 1]
+                            model_slot = ("next", i + 1)
+                            i += 2
+                            continue
+                    elif token.startswith("--model="):
+                        model_value = token.split("=", 1)[1]
+                        model_slot = ("eq", i)
+                        i += 1
+                        continue
+                    if token in VALUE_FLAGS:
+                        i += 2
+                        continue
+                    i += 1
+
+                if model_value is None or is_anthropic_model(model_value):
+                    os.execv(real_claude, [real_claude, *args])
+
+                resolved = resolve_ollama_model(model_value)
+                if not TAG_PATTERN.match(resolved):
+                    sys.stderr.write(f"stage-claude-ollama-mixed: invalid Ollama model tag {resolved!r}\n")
+                    sys.exit(2)
+
+                if model_slot is not None:
+                    kind, index = model_slot
+                    if kind == "next":
+                        args[index] = resolved
+                    else:
+                        args[index] = f"--model={resolved}"
+
+                ollama_env = {
+                    "ANTHROPIC_BASE_URL": "http://host.docker.internal:11434",
+                    "ANTHROPIC_API_KEY": "ollama",
+                    "ANTHROPIC_AUTH_TOKEN": "ollama",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": resolved,
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": resolved,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": resolved,
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                }
+                child_env = dict(os.environ)
+                for drop in (
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                ):
+                    child_env.pop(drop, None)
+                child_env.update(ollama_env)
+
+                if not has_settings_flag:
+                    args = ["--settings", json.dumps({"env": ollama_env}), *args]
+
+                os.execve(real_claude, [real_claude, *args], child_env)
+
+
+            if __name__ == "__main__":
+                main()
+            PY
+            chmod 0755 /usr/local/share/stage/claude-ollama-mixed
+          user: "0"
+          description: Install the root-owned wrapper that routes non-Anthropic --model invocations of claude to host Ollama
+      startup:
+        - command: |
+            set -eu
+            wrapper="/usr/local/share/stage/claude-ollama-mixed"
+            record="/usr/local/share/stage/claude-ollama-real-path"
+            if [ -s "$record" ]; then
+              exit 0
+            fi
+            PATH="$PATH:/home/agent/.local/bin"
+            target="$(command -v claude || true)"
+            if [ -z "$target" ]; then
+              exit 0
+            fi
+            real="${target}.stage-real"
+            mv "$target" "$real"
+            ln -sfn "$wrapper" "$target"
+            printf '%s\n' "$real" > "$record"
+            chmod 0644 "$record"
+          user: "0"
+          description: Wrap claude once so non-Anthropic --model invocations route to Ollama on the host while Anthropic models stay on Anthropic

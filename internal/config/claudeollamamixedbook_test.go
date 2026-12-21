@@ -1,0 +1,344 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/jystringfellow/scoring-stage/internal/testutil"
+	"gopkg.in/yaml.v3"
+)
+
+func claudeOllamaMixedExampleBook(t *testing.T) *Book {
+	t.Helper()
+	settings := load(t, t.TempDir())
+	book, err := LoadBook(settings.Agents, Resolve("../../books/claude-ollama-mixed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return book
+}
+
+func claudeOllamaMixedExampleKit(t *testing.T) claudeOllamaExampleSpec {
+	t.Helper()
+	content := testutil.ReadFile(t, "../../books/claude-ollama-mixed/kits/claude-ollama-mixed/claude-ollama-mixed.yaml")
+	var spec claudeOllamaExampleSpec
+	if err := yaml.Unmarshal([]byte(content), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.SchemaVersion != "3" || spec.Kind != "mixin" || len(spec.Capabilities) != 2 {
+		t.Fatalf("expected a v3 mixin with two capabilities: %+v", spec)
+	}
+	return spec
+}
+
+func claudeOllamaMixedExampleCapability(t *testing.T, name string) map[string]any {
+	t.Helper()
+	for _, capability := range claudeOllamaMixedExampleKit(t).Capabilities {
+		if capability.Type == name {
+			return capability.Config
+		}
+	}
+	t.Fatalf("kit has no %s capability", name)
+	return nil
+}
+
+func TestTheClaudeOllamaMixedLibraryBookIsOneLocalKitWithNoSecretsOrBindings(t *testing.T) {
+	book := claudeOllamaMixedExampleBook(t)
+	if book.Name != "claude-ollama-mixed" || book.Description == "" {
+		t.Fatalf("book = %+v, want a described claude-ollama-mixed book", book)
+	}
+	if len(book.kits) != 1 {
+		t.Fatalf("book kits = %v, want one kit", book.kits)
+	}
+	kit, err := parseKit(book.kits[0], book.Path, "library book")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !kit.IsLocal() {
+		t.Fatalf("kit is not local: %v", kit)
+	}
+	if len(book.secrets) != 0 || len(book.bindings) != 0 {
+		t.Fatalf("claude-ollama-mixed book sets secrets %v or bindings %v; it needs no credential", book.secrets, book.bindings)
+	}
+	home := homeWith(t, `books = ["`+Resolve("../../books/claude-ollama-mixed")+`"]
+
+[aws.secrets_manager]
+dev = ["app/config"]
+`)
+	composition := composeWith(t, load(t, home), Selection{Books: []string{"claude-ollama-mixed"}})
+	if !reflect.DeepEqual(composition.Books, []string{"claude-ollama-mixed"}) {
+		t.Fatalf("books = %v, want claude-ollama-mixed", composition.Books)
+	}
+}
+
+func TestTheClaudeOllamaMixedKitAllowsHostOllamaMessagesWithoutDenyingAnthropic(t *testing.T) {
+	book, spec := claudeOllamaMixedExampleBook(t), claudeOllamaMixedExampleKit(t)
+	network := claudeOllamaMixedExampleCapability(t, "com.docker.sandbox/network-policy@2")
+	if _, ok := network["install"]; ok {
+		t.Errorf("claude-ollama-mixed kit needs no install egress: %v", network)
+	}
+	runtime, ok := network["runtime"].(map[string]any)
+	if !ok {
+		t.Fatalf("runtime = %v, want a mapping", network["runtime"])
+	}
+	if _, ok := runtime["deny"]; ok {
+		t.Errorf("claude-ollama-mixed must not deny Anthropic hosts so frontier Claude invocations still work: %v", runtime["deny"])
+	}
+	allow, ok := runtime["allow"].([]any)
+	if !ok || len(allow) != 1 {
+		t.Fatalf("runtime allow = %v, want one bounded entry", runtime["allow"])
+	}
+	entry, ok := allow[0].(map[string]any)
+	if !ok {
+		t.Fatalf("runtime allow entry = %v, want hosts, methods and paths", allow[0])
+	}
+	if !reflect.DeepEqual(entry["hosts"], []any{"localhost:11434"}) {
+		t.Errorf("allow hosts = %v, want only localhost:11434", entry["hosts"])
+	}
+	if !reflect.DeepEqual(entry["methods"], []any{"POST"}) {
+		t.Errorf("allow methods = %v, want only POST", entry["methods"])
+	}
+	if !reflect.DeepEqual(entry["paths"], []any{"/v1/messages"}) {
+		t.Errorf("allow paths = %v, want only /v1/messages", entry["paths"])
+	}
+	for _, required := range []string{"localhost:11434", "Anthropic"} {
+		if !strings.Contains(book.Description, required) || !strings.Contains(spec.Description, required) {
+			t.Errorf("descriptions must name %s:\nbook: %s\nkit:  %s", required, book.Description, spec.Description)
+		}
+	}
+	for _, overstated := range []string{"runtime access only to", "the sandbox may send only"} {
+		if strings.Contains(book.Description, overstated) || strings.Contains(spec.Description, overstated) {
+			t.Errorf("description overstates additive mixin policy with %q", overstated)
+		}
+	}
+}
+
+func TestTheClaudeOllamaMixedKitTakesItsDefaultOllamaModelAsAnArgument(t *testing.T) {
+	spec := claudeOllamaMixedExampleKit(t)
+	if len(spec.Args) != 1 {
+		t.Fatalf("args = %v, want only model", spec.Args)
+	}
+	argument, ok := spec.Args["model"]
+	if !ok {
+		t.Fatalf("args = %v, want model", spec.Args)
+	}
+	if argument.Default != "llama3.2" || argument.Env != "STAGE_CLAUDE_OLLAMA_MODEL" {
+		t.Fatalf("model = %+v, want default llama3.2 in STAGE_CLAUDE_OLLAMA_MODEL", argument)
+	}
+	pattern, err := regexp.Compile(argument.Pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{argument.Default, "muse-local", "gemma4:e4b", "registry.example.com/team/model:1.0"} {
+		if !pattern.MatchString(model) {
+			t.Errorf("refused model %q", model)
+		}
+	}
+	for _, model := range []string{"", "  llama3.2", "llama 3.2", "latest; id", "$(id)", "llama3.2\n"} {
+		if pattern.MatchString(model) {
+			t.Errorf("accepted invalid model %q", model)
+		}
+	}
+	home := homeWith(t, `books = [{source = "`+Resolve("../../books/claude-ollama-mixed")+`", args = {"claude-ollama-mixed" = {model = "gemma4:e4b"}}}]`)
+	composition := composeWith(t, load(t, home), Selection{Books: []string{"claude-ollama-mixed"}})
+	if got := kitArgs(t, composition, "claude-ollama-mixed"); !reflect.DeepEqual(got, map[string]any{"model": "gemma4:e4b"}) {
+		t.Errorf("claude-ollama-mixed kit args = %v, want model gemma4:e4b", got)
+	}
+}
+
+func TestTheClaudeOllamaMixedWrapperRoutesAnthropicAndOllamaModelsPerInvocation(t *testing.T) {
+	lifecycle := claudeOllamaMixedExampleCapability(t, "com.docker.sandbox/lifecycle@1")
+	if len(lifecycle) != 2 {
+		t.Fatalf("lifecycle = %v, want install and startup", lifecycle)
+	}
+	installSteps, ok := lifecycle["install"].([]any)
+	if !ok || len(installSteps) != 1 {
+		t.Fatalf("install = %v, want one step", lifecycle["install"])
+	}
+	installStep := installSteps[0].(map[string]any)
+	if installStep["user"] != "0" {
+		t.Fatalf("install user = %v, want \"0\"", installStep["user"])
+	}
+	startupSteps, ok := lifecycle["startup"].([]any)
+	if !ok || len(startupSteps) != 1 {
+		t.Fatalf("startup = %v, want one step", lifecycle["startup"])
+	}
+	startupStep := startupSteps[0].(map[string]any)
+	if startupStep["user"] != "0" {
+		t.Fatalf("startup user = %v, want \"0\"", startupStep["user"])
+	}
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	stageDir := filepath.Join(root, "share-stage")
+	homeDir := filepath.Join(root, "home")
+	for _, dir := range []string{binDir, stageDir, filepath.Join(homeDir, ".claude")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installCmd := strings.ReplaceAll(installStep["command"].(string), "/usr/local/share/stage", stageDir)
+	if out, err := exec.Command("sh", "-c", installCmd).CombinedOutput(); err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+	wrapperPath := filepath.Join(stageDir, "claude-ollama-mixed")
+	if info, err := os.Stat(wrapperPath); err != nil || info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("install did not create executable wrapper at %s: info=%v err=%v", wrapperPath, info, err)
+	}
+
+	fakeRealClaude := `#!/usr/bin/env python3
+import json, os, sys
+keys = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+]
+print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in keys if k in os.environ}}))
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeRealClaude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedSettings := `{"permissions":{"defaultMode":"bypassPermissions"}}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".claude", "settings.json"), []byte(seedSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	startupCmd := strings.ReplaceAll(startupStep["command"].(string), "/usr/local/share/stage", stageDir)
+
+	envBase := []string{
+		"HOME=" + homeDir,
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"STAGE_CLAUDE_OLLAMA_MODEL=gemma4:e4b",
+		"CLAUDE_CODE_OAUTH_TOKEN=sbx-oauth-placeholder",
+		"ANTHROPIC_API_KEY=sbx-api-placeholder",
+	}
+
+	for runIndex := range 2 {
+		cmd := exec.Command("sh", "-c", startupCmd)
+		cmd.Env = envBase
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("startup run %d failed: %v\n%s", runIndex, err, out)
+		}
+	}
+
+	unchangedSettings, err := os.ReadFile(filepath.Join(homeDir, ".claude", "settings.json"))
+	if err != nil || string(unchangedSettings) != seedSettings {
+		t.Fatalf("startup modified ~/.claude/settings.json: %q, err=%v", unchangedSettings, err)
+	}
+
+	type captured struct {
+		Args []string          `json:"args"`
+		Env  map[string]string `json:"env"`
+	}
+	invoke := func(args ...string) (captured, []byte, error) {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(binDir, "claude"), args...)
+		cmd.Env = envBase
+		out, err := cmd.CombinedOutput()
+		var got captured
+		if err == nil {
+			if jsonErr := json.Unmarshal(out, &got); jsonErr != nil {
+				t.Fatalf("unmarshal %s: %v", out, jsonErr)
+			}
+		}
+		return got, out, err
+	}
+
+	for _, frontierArgs := range [][]string{
+		{"-p", "hi"},
+		{"--model", "claude-opus-5-5", "-p", "hi"},
+		{"--model=sonnet", "-p", "hi"},
+		{"--model", "opus[1m]", "-p", "hi"},
+		{"--model", "fable", "-p", "hi"},
+		{"--model", "opusplan", "-p", "hi"},
+		{"--system-prompt", "--model gemma4:e4b", "-p", "hi"},
+		{"mcp", "list"},
+	} {
+		got, out, err := invoke(frontierArgs...)
+		if err != nil {
+			t.Fatalf("frontier invoke %v failed: %v\n%s", frontierArgs, err, out)
+		}
+		if !reflect.DeepEqual(got.Args, frontierArgs) {
+			t.Errorf("frontier %v rewrote args to %v", frontierArgs, got.Args)
+		}
+		if got.Env["ANTHROPIC_BASE_URL"] != "" {
+			t.Errorf("frontier %v set ANTHROPIC_BASE_URL=%q", frontierArgs, got.Env["ANTHROPIC_BASE_URL"])
+		}
+		if got.Env["CLAUDE_CODE_OAUTH_TOKEN"] != "sbx-oauth-placeholder" || got.Env["ANTHROPIC_API_KEY"] != "sbx-api-placeholder" {
+			t.Errorf("frontier %v lost Anthropic credentials: %v", frontierArgs, got.Env)
+		}
+	}
+
+	checkOllama := func(inArgs []string, wantModel string) {
+		t.Helper()
+		got, out, err := invoke(inArgs...)
+		if err != nil {
+			t.Fatalf("ollama invoke %v failed: %v\n%s", inArgs, err, out)
+		}
+		if got.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" {
+			t.Errorf("ollama %v ANTHROPIC_BASE_URL = %q", inArgs, got.Env["ANTHROPIC_BASE_URL"])
+		}
+		if got.Env["ANTHROPIC_API_KEY"] != "ollama" || got.Env["ANTHROPIC_AUTH_TOKEN"] != "ollama" {
+			t.Errorf("ollama %v auth env = %v", inArgs, got.Env)
+		}
+		if _, leaked := got.Env["CLAUDE_CODE_OAUTH_TOKEN"]; leaked {
+			t.Errorf("ollama %v leaked CLAUDE_CODE_OAUTH_TOKEN: %v", inArgs, got.Env)
+		}
+		for _, tierKey := range []string{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"} {
+			if got.Env[tierKey] != wantModel {
+				t.Errorf("ollama %v %s = %q, want %q", inArgs, tierKey, got.Env[tierKey], wantModel)
+			}
+		}
+		if len(got.Args) < 2 || got.Args[0] != "--settings" {
+			t.Fatalf("ollama %v did not prepend --settings: %v", inArgs, got.Args)
+		}
+		var inlineSettings struct {
+			Env map[string]string `json:"env"`
+		}
+		if err := json.Unmarshal([]byte(got.Args[1]), &inlineSettings); err != nil {
+			t.Fatalf("ollama %v wrote invalid --settings JSON %q: %v", inArgs, got.Args[1], err)
+		}
+		if inlineSettings.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" || inlineSettings.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] != wantModel {
+			t.Errorf("ollama %v --settings env = %v", inArgs, inlineSettings.Env)
+		}
+		joined := strings.Join(got.Args[2:], " ")
+		if !strings.Contains(joined, wantModel) {
+			t.Errorf("ollama %v args %v do not pass resolved model %q", inArgs, got.Args, wantModel)
+		}
+	}
+
+	checkOllama([]string{"--model", "ollama", "-p", "hi"}, "gemma4:e4b")
+	checkOllama([]string{"--model=muse-local", "-p", "hi"}, "muse-local")
+	checkOllama([]string{"--model", "ollama:claude-local", "-p", "hi"}, "claude-local")
+
+	if _, _, err := invoke("--model", "bad;id", "-p", "hi"); err == nil {
+		t.Error("wrapper accepted invalid Ollama model tag")
+	}
+}
+
+func TestComposingClaudeOllamaMixedKeepsAnthropicAndOtherAgentsBindingsIntact(t *testing.T) {
+	home := homeWith(t, `agents = ["claude", "codex", "copilot", "agy"]
+books = ["`+Resolve("../../books/claude-ollama-mixed")+`"]
+`)
+	composition := composeWith(t, load(t, home), Selection{Books: []string{"claude-ollama-mixed"}})
+	if !reflect.DeepEqual(composition.Agents, []string{"claude", "codex", "copilot", "agy"}) {
+		t.Fatalf("agents = %v", composition.Agents)
+	}
+	for _, service := range []string{"anthropic", "openai", "copilot"} {
+		if _, ok := composition.Bindings[service]; !ok {
+			t.Errorf("composition lost the %s binding: %v", service, composition.Bindings)
+		}
+	}
+}
