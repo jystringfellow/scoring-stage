@@ -45,7 +45,10 @@ capabilities:
             import json
             import os
             import re
+            import signal
+            import subprocess
             import sys
+            import tempfile
 
             RECORD_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-ollama-real-path")
             OLLAMA_BASE_URL = "http://host.docker.internal:11434"
@@ -141,22 +144,24 @@ capabilities:
                 return clean
 
 
-            def merge_ollama_settings(raw: str, ollama_env: dict) -> str:
+            def merge_ollama_settings(raw: str, ollama_env: dict, temp_files: list) -> str:
                 stripped = raw.lstrip()
                 parsed = None
+                from_file = True
                 if stripped.startswith("{"):
                     try:
                         parsed = json.loads(raw)
-                    except ValueError as exc:
+                        from_file = False
+                    except ValueError:
                         if not os.path.isfile(raw):
-                            sys.stderr.write(f"stage-claude-ollama-mixed: invalid --settings JSON: {exc}\n")
+                            sys.stderr.write("stage-claude-ollama-mixed: invalid --settings JSON\n")
                             sys.exit(2)
                 if parsed is None:
                     try:
                         with open(raw, encoding="utf-8") as handle:
                             parsed = json.load(handle)
                     except (OSError, ValueError) as exc:
-                        sys.stderr.write(f"stage-claude-ollama-mixed: cannot read --settings {raw!r}: {exc}\n")
+                        sys.stderr.write(f"stage-claude-ollama-mixed: cannot read --settings file: {exc}\n")
                         sys.exit(2)
                 if not isinstance(parsed, dict):
                     sys.stderr.write("stage-claude-ollama-mixed: --settings must be a JSON object\n")
@@ -177,7 +182,16 @@ capabilities:
 
                 merged = dict(parsed)
                 merged["env"] = merged_env
-                return json.dumps(merged)
+                serialized = json.dumps(merged)
+                if not from_file:
+                    return serialized
+
+                fd, temp_path = tempfile.mkstemp(prefix="stage-claude-settings-", suffix=".json")
+                temp_files.append(temp_path)
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(serialized)
+                return temp_path
 
 
             def main() -> None:
@@ -280,17 +294,50 @@ capabilities:
                 if dangling_settings:
                     sys.stderr.write("stage-claude-ollama-mixed: --settings requires a value\n")
                     sys.exit(2)
-                if settings_slots:
-                    for kind, index, raw_settings in settings_slots:
-                        merged_json = merge_ollama_settings(raw_settings, ollama_env)
-                        if kind == "next":
-                            args[index] = merged_json
-                        else:
-                            args[index] = f"--settings={merged_json}"
-                else:
-                    args = ["--settings", json.dumps({"env": ollama_env}), *args]
 
-                os.execve(real_claude, [real_claude, *args], child_env)
+                temp_files = []
+                try:
+                    if settings_slots:
+                        for kind, index, raw_settings in settings_slots:
+                            merged_target = merge_ollama_settings(raw_settings, ollama_env, temp_files)
+                            if kind == "next":
+                                args[index] = merged_target
+                            else:
+                                args[index] = f"--settings={merged_target}"
+                    else:
+                        args = ["--settings", json.dumps({"env": ollama_env}), *args]
+
+                    if not temp_files:
+                        os.execve(real_claude, [real_claude, *args], child_env)
+
+                    proc = subprocess.Popen([real_claude, *args], env=child_env)
+
+                    def forward_signal(signum, _frame):
+                        if proc.poll() is None:
+                            try:
+                                proc.send_signal(signum)
+                            except OSError:
+                                pass
+
+                    for sig in (signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(sig, forward_signal)
+
+                    while True:
+                        try:
+                            rc = proc.wait()
+                            break
+                        except KeyboardInterrupt:
+                            continue
+                finally:
+                    for temp_path in temp_files:
+                        try:
+                            os.unlink(temp_path)
+                        except OSError:
+                            pass
+
+                if rc < 0:
+                    sys.exit(128 + (-rc))
+                sys.exit(rc)
 
 
             if __name__ == "__main__":

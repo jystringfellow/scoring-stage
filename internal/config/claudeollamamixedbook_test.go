@@ -194,7 +194,7 @@ func TestTheClaudeOllamaMixedWrapperRoutesAnthropicAndOllamaModelsPerInvocation(
 	}
 
 	fakeRealClaude := `#!/usr/bin/env python3
-import json, os, sys
+import json, os, stat, sys
 keys = [
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_API_KEY",
@@ -205,7 +205,23 @@ keys = [
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_OAUTH_TOKEN",
 ]
-print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in keys if k in os.environ}}))
+args = sys.argv[1:]
+settings_files = {}
+for idx, tok in enumerate(args):
+    candidate = None
+    if tok == "--settings" and idx + 1 < len(args):
+        candidate = args[idx + 1]
+    elif tok.startswith("--settings="):
+        candidate = tok.split("=", 1)[1]
+    if candidate and not candidate.lstrip().startswith("{") and os.path.isfile(candidate):
+        mode = stat.S_IMODE(os.stat(candidate).st_mode)
+        with open(candidate, encoding="utf-8") as fh:
+            settings_files[candidate] = {"mode": f"{mode:04o}", "content": fh.read()}
+print(json.dumps({
+    "args": args,
+    "env": {k: os.environ.get(k) for k in keys if k in os.environ},
+    "settings_files": settings_files,
+}))
 `
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeRealClaude), 0o755); err != nil {
 		t.Fatal(err)
@@ -217,8 +233,13 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 
 	startupCmd := strings.ReplaceAll(startupStep["command"].(string), "/usr/local/share/stage", stageDir)
 
+	tmpDir := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	envBase := []string{
 		"HOME=" + homeDir,
+		"TMPDIR=" + tmpDir,
 		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"STAGE_CLAUDE_OLLAMA_MODEL=gemma4:e4b",
 		"CLAUDE_CODE_OAUTH_TOKEN=sbx-oauth-placeholder",
@@ -238,9 +259,14 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 		t.Fatalf("startup modified ~/.claude/settings.json: %q, err=%v", unchangedSettings, err)
 	}
 
+	type capturedFile struct {
+		Mode    string `json:"mode"`
+		Content string `json:"content"`
+	}
 	type captured struct {
-		Args []string          `json:"args"`
-		Env  map[string]string `json:"env"`
+		Args          []string                `json:"args"`
+		Env           map[string]string       `json:"env"`
+		SettingsFiles map[string]capturedFile `json:"settings_files"`
 	}
 	invoke := func(args ...string) (captured, []byte, error) {
 		t.Helper()
@@ -355,8 +381,9 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 	}
 
 	settingsFile := filepath.Join(root, "caller-settings.json")
-	fileOriginal := `{"hooks":{"PreToolUse":[]},"env":{"FROM_FILE":"1","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_API_KEY":"caller-key"}}`
-	if err := os.WriteFile(settingsFile, []byte(fileOriginal), 0o644); err != nil {
+	const fileCanarySecret = "example-service-secret-canary-98765"
+	fileOriginal := `{"hooks":{"PreToolUse":[]},"env":{"FROM_FILE":"1","EXAMPLE_SERVICE_TOKEN":"` + fileCanarySecret + `","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_API_KEY":"caller-key","CLAUDE_CODE_OAUTH_TOKEN":"should-drop"}}`
+	if err := os.WriteFile(settingsFile, []byte(fileOriginal), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	gotFile, outFile, err := invoke("--settings="+settingsFile, "--model", "muse-local", "-p", "hi")
@@ -367,25 +394,54 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 	if err != nil || string(diskAfter) != fileOriginal {
 		t.Fatalf("wrapper mutated caller settings file on disk: %q err=%v", diskAfter, err)
 	}
-	if len(gotFile.Args) < 1 || !strings.HasPrefix(gotFile.Args[0], "--settings={") {
-		t.Fatalf("ollama with file --settings= did not rewrite to inline merged JSON: %v", gotFile.Args)
+	for _, arg := range gotFile.Args {
+		if strings.Contains(arg, fileCanarySecret) || strings.Contains(arg, "EXAMPLE_SERVICE_TOKEN") {
+			t.Fatalf("file-based --settings leaked file contents onto argv: %v", gotFile.Args)
+		}
+	}
+	if len(gotFile.Args) < 1 || !strings.HasPrefix(gotFile.Args[0], "--settings=") {
+		t.Fatalf("ollama with file --settings= produced unexpected args: %v", gotFile.Args)
+	}
+	tempSettingsPath := strings.TrimPrefix(gotFile.Args[0], "--settings=")
+	if tempSettingsPath == settingsFile || strings.HasPrefix(strings.TrimSpace(tempSettingsPath), "{") {
+		t.Fatalf("ollama with file --settings= did not use a separate temporary file: %q", tempSettingsPath)
+	}
+	recordedFile, ok := gotFile.SettingsFiles[tempSettingsPath]
+	if !ok {
+		t.Fatalf("real claude did not see readable temporary settings file %q: %+v", tempSettingsPath, gotFile)
+	}
+	if recordedFile.Mode != "0600" {
+		t.Errorf("temporary settings file mode = %s, want 0600", recordedFile.Mode)
+	}
+	if _, statErr := os.Stat(tempSettingsPath); !os.IsNotExist(statErr) {
+		t.Errorf("temporary settings file %s was not cleaned up after exit: err=%v", tempSettingsPath, statErr)
 	}
 	var mergedFile struct {
 		Hooks map[string]any    `json:"hooks"`
 		Env   map[string]string `json:"env"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(gotFile.Args[0], "--settings=")), &mergedFile); err != nil {
-		t.Fatalf("unmarshal merged file --settings %q: %v", gotFile.Args[0], err)
+	if err := json.Unmarshal([]byte(recordedFile.Content), &mergedFile); err != nil {
+		t.Fatalf("unmarshal merged temporary settings file %q: %v", recordedFile.Content, err)
 	}
-	if _, ok := mergedFile.Hooks["PreToolUse"]; !ok || mergedFile.Env["FROM_FILE"] != "1" {
+	if _, ok := mergedFile.Hooks["PreToolUse"]; !ok || mergedFile.Env["FROM_FILE"] != "1" || mergedFile.Env["EXAMPLE_SERVICE_TOKEN"] != fileCanarySecret {
 		t.Errorf("merged file --settings lost caller fields: %+v", mergedFile)
+	}
+	if _, leaked := mergedFile.Env["CLAUDE_CODE_OAUTH_TOKEN"]; leaked {
+		t.Errorf("merged file --settings retained CLAUDE_CODE_OAUTH_TOKEN: %v", mergedFile.Env)
 	}
 	if mergedFile.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" || mergedFile.Env["ANTHROPIC_API_KEY"] != "ollama" || mergedFile.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "muse-local" {
 		t.Errorf("merged file --settings did not enforce Ollama routing: %v", mergedFile.Env)
 	}
 
-	if _, _, err := invoke("--settings", filepath.Join(root, "missing-settings.json"), "--model", "ollama", "-p", "hi"); err == nil {
+	if _, _, err := invoke("--settings", settingsFile, "--settings", filepath.Join(root, "missing-settings.json"), "--model", "ollama", "-p", "hi"); err == nil {
 		t.Error("wrapper accepted unreadable --settings file on Ollama invocation")
+	}
+	leftovers, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("wrapper left temporary files behind in %s: %v", tmpDir, leftovers)
 	}
 }
 
@@ -431,9 +487,14 @@ print(json.dumps({"args": sys.argv[1:], "env": captured_env}))
 		t.Fatalf("startup failed: %v\n%s", err, out)
 	}
 
+	type capturedFile struct {
+		Mode    string `json:"mode"`
+		Content string `json:"content"`
+	}
 	type captured struct {
-		Args []string          `json:"args"`
-		Env  map[string]string `json:"env"`
+		Args          []string                `json:"args"`
+		Env           map[string]string       `json:"env"`
+		SettingsFiles map[string]capturedFile `json:"settings_files"`
 	}
 	invokeWithEnv := func(env []string, args ...string) captured {
 		t.Helper()
