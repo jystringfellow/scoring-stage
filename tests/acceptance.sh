@@ -210,5 +210,27 @@ if [ -n "$granted" ]; then
     "out=\$(/home/agent/.local/bin/stage-aws-credentials $ungranted 2>&1); echo \"\$out\" | grep -q 'not granted to this sandbox'"
 fi
 
+if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"' ~/.claude/settings.json" >/dev/null 2>&1; then
+  ollama_model="$(box "jq -r .model ~/.claude/settings.json" 2>/dev/null)"
+  check "claude-ollama settings point Claude Code at the host Ollama" \
+    "jq -e '.env.ANTHROPIC_BASE_URL == \"http://host.docker.internal:11434\" and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == \"1\"' ~/.claude/settings.json >/dev/null"
+  if [ -n "$ollama_model" ]; then
+    check "POST /v1/messages on the host Ollama answers" \
+      "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 1, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
+    check "claude --model answers through the host Ollama" \
+      "timeout 180 claude --model '$ollama_model' -p 'Reply with the word READY.' | grep -q READY"
+  else
+    echo "skip the host Ollama inference checks (no model in ~/.claude/settings.json)"
+  fi
+  check "GET /api/tags is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://host.docker.internal:11434/api/tags)\" = 403"
+  check "POST /api/pull is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
+  check "POST /v1/chat/completions is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
+else
+  echo "skip the claude-ollama checks (this sandbox's settings do not point at the host Ollama)"
+fi
+
 echo "failures: $failures"
 exit "$failures"

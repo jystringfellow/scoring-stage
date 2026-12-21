@@ -1,0 +1,3 @@
+name = "claude-ollama"
+description = "Claude Code backed by Ollama on the host: runtime access only to POST /v1/messages on localhost:11434, and ~/.claude/settings.json pointing Claude Code at http://host.docker.internal:11434 with a local model. No install egress, no secrets, no bindings and no credentials; pull the model on the host first."
+kits = ["./kits/claude-ollama"]

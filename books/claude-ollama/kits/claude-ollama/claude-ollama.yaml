@@ -1,24 +1,25 @@
 # syntax=docker/sandbox-kit:3
 schemaVersion: "3"
 kind: mixin
-displayName: Ollama
+displayName: Claude Code on host Ollama
 description: >-
-  Claude Code against Ollama on the host. At runtime the sandbox may send
+  Claude Code backed by Ollama on the host. At runtime the sandbox may send
   only POST /v1/messages to localhost:11434, the host inference endpoint
   that sbx matches as host.docker.internal; Ollama's native /api endpoints
   stay unreachable. Install writes ~/.claude/settings.json so Claude Code
   uses that endpoint, with the model argument for every tier, instead of
   Anthropic. No install egress, no secrets, no bindings and no credentials.
-  The model must already be pulled on the host, and Ollama must listen
-  beyond loopback, such as OLLAMA_HOST=0.0.0.0:11434, for the host
-  endpoint to reach it.
+  The model must already be pulled on the host. Ollama's default loopback
+  bind should reach the host endpoint the way the stage broker's does;
+  bind beyond loopback only if a live check shows it does not, and then
+  restrict the port at the host.
 
 args:
   model:
     default: "llama3.2"
     pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
     description: Ollama model tag used for every Claude Code tier, such as llama3.2 or qwen2.5-coder:32b
-    env: STAGE_OLLAMA_MODEL
+    env: STAGE_CLAUDE_OLLAMA_MODEL
 
 capabilities:
   - type: com.docker.sandbox/network-policy@2
@@ -45,7 +46,7 @@ capabilities:
                 settings = {}
             if not isinstance(settings, dict):
                 settings = {}
-            model = os.environ["STAGE_OLLAMA_MODEL"]
+            model = os.environ["STAGE_CLAUDE_OLLAMA_MODEL"]
             env = settings.setdefault("env", {})
             if not isinstance(env, dict):
                 env = settings["env"] = {}
@@ -64,5 +65,5 @@ capabilities:
                 handle.write("\n")
             PY
           user: agent
-          env: [STAGE_OLLAMA_MODEL]
+          env: [STAGE_CLAUDE_OLLAMA_MODEL]
           description: Point Claude Code at Ollama on the host with the model argument, merging into ~/.claude/settings.json

@@ -805,3 +805,31 @@ Checked, each request sent from inside with curl and no token:
   `services = stage-broker`, and `[services stage-broker]` with `secrets_manager` pointing at the run's port.
 - Not checked: an SDK reading `[services stage-broker]`, since the `shell` base has no `aws` CLI, Python or Node;
   the kit on its own ports; `BatchGetSecretValue`.
+
+## 2026-12-21: a kit deny for the Anthropic hosts blocks the claude mixin's provisioning
+
+- **sbx:** 0.57.0, macOS.
+- **stage:** branch `feat/ollama-book` at 3a3a24d, with working-tree changes to the claude-ollama book and kit,
+  built to a temporary binary. The probe used its own `STAGE_HOME` under a temp directory with
+  `agents = ["claude", "codex", "agy"]`, the claude-ollama book by path, `[github] mode = "none"`, and
+  `[agent.claude]` pinning the built-in claude-mixin with `bindings = {}`.
+- **Credentials:** none real. GitHub was disabled, the anthropic binding was cleared, and the generated env file
+  carried only `copilot` and `openai` bindings. Ollama was not exercised; no sandbox with the book came up.
+- **Shared state:** the global policy was uninitialized, so `sbx policy init deny-all` was run for the probe;
+  nothing was reset. The probe created `~/.config/sbx/credentials.yaml`, which did not exist before.
+
+Checked:
+
+- **A runtime deny for the Anthropic hosts stops `stage up` at kit apply.** The claude-ollama kit's
+  `network-policy@2` denied `api.anthropic.com` and `platform.claude.com`; `sbx policy log` showed one
+  `api.anthropic.com:443` request "Denied by local rule" during provisioning.
+- **An install-phase allow does not override the deny.** Adding an install allow for the same hosts failed
+  identically.
+- **Control:** the same sandbox without the book came up, `claude --version` printed `2.1.319 (Claude Code)`,
+  and `curl https://api.anthropic.com/v1/messages` got 405, so the mixin's Anthropic egress is reachable when
+  no kit denies it.
+- **Restoration:** both probe sandboxes were removed with `stage down`, and the probe-created
+  `~/.config/sbx/credentials.yaml` was deleted. The global `deny-all` policy initialization remains.
+- Not checked: the allow-only claude-ollama kit creating a sandbox, a loopback Ollama answering through the host
+  endpoint, whether `POST /v1/messages` alone suffices for a full Claude Code session, or `--model` switching
+  between two pulled models in a running sandbox.
