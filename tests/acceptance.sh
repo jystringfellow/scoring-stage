@@ -228,7 +228,7 @@ if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"'
   check "POST /api/pull is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
   check "POST /v1/chat/completions is refused at the proxy" \
-    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/chat/completions -d '{}')\" = 403"
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
   check "POST /v1/messages on api.anthropic.com is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://api.anthropic.com/v1/messages -d '{}')\" = 403"
   check "GET /v1/models on api.anthropic.com is refused at the proxy" \
@@ -259,7 +259,7 @@ elif box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; t
   check "POST /v1/chat/completions is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
   check "api.anthropic.com stays reachable for frontier Claude sessions" \
-    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/messages)\" != 403"
+    "status=\"\$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/messages)\" && test \"\$status\" != 000 && test \"\$status\" != 403"
 else
   echo "skip the claude-ollama checks (this sandbox does not carry claude-ollama or claude-ollama-mixed)"
 fi

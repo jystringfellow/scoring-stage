@@ -322,6 +322,8 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 	checkOllama([]string{"--model", "ollama", "-p", "hi"}, "gemma4:e4b")
 	checkOllama([]string{"--model=muse-local", "-p", "hi"}, "muse-local")
 	checkOllama([]string{"--model", "ollama:claude-local", "-p", "hi"}, "claude-local")
+	checkOllama([]string{"--add-dir", "agents", "--model", "ollama", "-p", "hi"}, "gemma4:e4b")
+	checkOllama([]string{"--allowedTools", "Read", "mcp", "--model", "muse-local", "-p", "hi"}, "muse-local")
 
 	if _, _, err := invoke("--model", "bad;id", "-p", "hi"); err == nil {
 		t.Error("wrapper accepted invalid Ollama model tag")
