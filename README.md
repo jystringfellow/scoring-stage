@@ -1405,6 +1405,8 @@ reference: nobody clones a books repository and nobody defines a short name.
 | [`books/dotnet`](books/dotnet) | The .NET SDK (channel 10.0) and any extra shared runtimes with `dotnet-install.sh`, and ICU and time zone data from Debian | `deb.debian.org`, `dhi.io`, `builds.dotnet.microsoft.com`, `ci.dot.net` | `api.nuget.org` and `*.nuget.org`, and on port 80 the certificate revocation hosts `dotnet restore` checks: `crl3.digicert.com`, `crl4.digicert.com`, `ocsp.digicert.com`, `crl.sectigo.com`, `s.symcb.com`, `s.symcd.com`, `ts-crl.ws.symantec.com`, `ts-ocsp.ws.symantec.com`, `www.microsoft.com` |
 | [`books/go`](books/go) | Go 1.27.3 from go.dev, and `gcc` and `libc6-dev` from Debian so `go test -race` runs | `deb.debian.org`, `security.debian.org`, `dhi.io`, `go.dev`, `dl.google.com`, `proxy.golang.org`, `sum.golang.org` | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` (module archives the proxy serves from Cloud Storage) |
 | [`books/python`](books/python) | uv from PyPI in a venv, and Python 3.12 through uv; no compiler | `pypi.org`, `files.pythonhosted.org`, and GET only to `github.com:443` under `/astral-sh/python-build-standalone/releases/download/**` and to `release-assets.githubusercontent.com:443` | `pypi.org`, `files.pythonhosted.org` |
+| [`books/claude-ollama`](books/claude-ollama) | Nothing installed; `~/.claude/settings.json` merged at startup to point Claude Code at Ollama on the host, with the `model` argument for every tier | none | `POST /v1/messages` only on `localhost:11434` (the host endpoint), and denies `/v1/**` on `api.anthropic.com:443` and `platform.claude.com:443` |
+| [`books/claude-ollama-mixed`](books/claude-ollama-mixed) | Root-owned `claude` wrapper under `/usr/local/share/stage/` leaving `~/.claude/settings.json` on Anthropic while routing `--model ollama` (the `model` argument) and non-Anthropic `--model` tags to Ollama on the host | none | `POST /v1/messages` only on `localhost:11434` (the host endpoint); `claude-mixin`'s Anthropic hosts stay open for frontier `claude` sessions |
 
 None of the books sets a secret, a binding or an AWS profile, and none needs a credential. Their grants add to
 those of the sandbox's other kits.
@@ -1448,6 +1450,8 @@ Each kit takes its tool's version as an argument, so one version of a book serve
 | `books/python` | `python` | `python` | `3.12` | `major.minor` or `major.minor.patch` |
 | `books/dotnet` | `dotnet` | `sdkChannel` | `10.0` | `major.minor` |
 | `books/dotnet` | `dotnet` | `runtimes` | none | space-separated `runtime:channel` pairs, such as `aspnetcore:8.0` |
+| `books/claude-ollama` | `claude-ollama` | `model` | `llama3.2` | Tool-capable Ollama model names, such as `llama3.2`, `gemma4:e4b` or `muse-local` |
+| `books/claude-ollama-mixed` | `claude-ollama-mixed` | `model` | `llama3.2` | Default tool-capable Ollama model tag used when `claude` is launched with `--model ollama`, such as `llama3.2`, `gemma4:e4b` or `muse-local` |
 
 Set them where the book is named (see Arguments under [Books by reference](#books-by-reference)); a book named
 without them uses the defaults. A repository that needs the .NET 11 SDK and the ASP.NET Core 8 runtime:
@@ -1464,9 +1468,71 @@ repositories need to set differently.
 Python builds can be downloaded only during installation; change the argument and recreate the sandbox when
 another version is needed.
 
+The `claude-ollama` and `claude-ollama-mixed` books both need Ollama on the host before the sandbox
+starts: a tool-capable model pulled (`ollama pull <model>`, or an alias such as `ollama create
+muse-local --from <model>`, since Claude Code sends tool definitions on its turns), and
+`OLLAMA_NO_CLOUD=1` so inference stays local. Keep Ollama on its default `127.0.0.1:11434` loopback
+bind: `localhost` inside the sandbox is the sandbox, not the host, and sbx forwards
+`host.docker.internal:11434` to the host's loopback listener the way it does for the stage broker's;
+binding `0.0.0.0` on a shared network would expose Ollama's unauthenticated HTTP API to other machines.
+On the host endpoint both kits allow only `POST /v1/messages`, so Ollama's native `/api` endpoints,
+including model management, stay unreachable. Pick one book per sandbox depending on whether `claude`
+itself should be local-only or mixed:
+
+- **`books/claude-ollama` (local-only `claude`, proxy-blocked Anthropic `/v1/**`):** At container
+  startup, after `claude-mixin` seeds its own hooks and permissions, the kit merges the host Ollama URL
+  and model defaults into `~/.claude/settings.json` and denies `/v1/**` on `api.anthropic.com:443` and
+  `platform.claude.com:443`. Do not list `~/.claude/settings.json` as [gear](#gear): gear is copied after
+  `sbx env create` returns and replaces the merged file until the sandbox next restarts. The `model`
+  argument sets the defaults the kit writes; a launch's `--model` flag overrides them without rebuilding
+  the sandbox, while the tier aliases stay at the book's model for subagents. Codex, Copilot and
+  Antigravity keep their own inference endpoints, so an ensemble can pair local `claude` chairs with
+  frontier chairs on the other agents while guaranteeing at the proxy that `claude` cannot spend
+  Anthropic credits.
+- **`books/claude-ollama-mixed` (frontier Anthropic `claude` and local Ollama `claude` side by side):**
+  Leaves `~/.claude/settings.json` and `claude-mixin`'s Anthropic egress and credentials intact, and
+  installs a root-owned wrapper around `claude`. Invocations with no `--model` or an Anthropic model
+  (`claude-*`, `opus`, `sonnet`, `haiku`, `fable`, `opusplan`, `default`, including `[1m]` suffixes) run
+  against Anthropic as usual; invocations with `--model ollama` (resolved to the book's `model`
+  argument), `--model ollama:<tag>` or any non-Anthropic `--model` tag (such as `llama3.2` or
+  `gemma4:e4b`) run that process against `http://host.docker.internal:11434` with its tier defaults set
+  to the chosen local model and `CLAUDE_CODE_OAUTH_TOKEN` removed from the child environment (and
+  nested Anthropic `claude` calls spawned from an Ollama session scrub those `ANTHROPIC_*` overrides so
+  `claude-mixin`'s login applies again). That lets
+  one orchestrator run seat frontier `claude` chairs and local `claude` chairs (for example
+  `claude_code:km-claude:ollama` or `claude_code:km-claude:gemma4:e4b` in kapellmeister) in the same
+  sandbox without modifying CAO. Because Anthropic stays open for the frontier chairs, routing between
+  Anthropic and Ollama in a mixed sandbox is per-invocation wrapper config rather than a proxy boundary
+  (see [Limitations](#limitations)); do not combine both books in one sandbox, since `claude-ollama`'s
+  `/v1/**` deny wins.
+
+With `books/claude-ollama`, the kit's `/v1/**` deny refuses Anthropic API calls at the proxy, while a
+host-wide deny for Anthropic's domains would block `claude-mixin`'s own provisioning, so non-`/v1` paths
+that `claude-mixin` allows remain reachable (see [Limitations](#limitations)). On a machine with no
+Anthropic login where you also want stage to omit the `anthropic` binding from new env files alongside
+`books/claude-ollama`, pair the book with an empty `bindings` override in your own config:
+
+```toml
+books = ["github.com/jystringfellow/scoring-stage//books/claude-ollama@v0.1.0"]
+
+[agent.claude]
+kit = "docker.io/sbx/claude-mixin:2.1.319"   # keeps claude-mixin; claude-ollama denies Anthropic /v1/**
+bindings = {}                                  # omits anthropic from new env files; does not alter egress
+```
+
+Clearing `bindings` stops stage from writing the binding for new sandboxes; a binding an earlier
+plain-claude sandbox already merged into sbx's `credentials.yaml`, or a global `anthropic` OAuth secret
+passed through `--allow-global-secrets`, stays in sbx until removed as described under
+[Global credential bindings](#one-time-setup), and `claude-ollama`'s `/v1/**` deny is what refuses
+Anthropic API calls at the proxy in either case. Leave `bindings` intact for `books/claude-ollama-mixed`
+so frontier `claude` sessions keep their Anthropic credential.
+
 What has been run: the Python book ran in a sandbox, given by path, on 2026-11-13. The Go book has not been run in
 a sandbox as a book. Its kit is the one this repository's own `.scoring-stage/config.toml` names. The .NET book has
-not been run in a sandbox from this repository. None has been used by reference in a sandbox;
+not been run in a sandbox from this repository. Both `books/claude-ollama` and `books/claude-ollama-mixed` ran end to
+end in sandboxes, given by path with a `model` argument, on 2026-12-21 against a loopback Ollama on the host, passing
+`tests/acceptance.sh` (with `books/claude-ollama-mixed` answering both frontier Anthropic and local host-Ollama
+prompts on `claude` in the same sandbox). None has been used by reference in a sandbox;
 [VERIFICATION.md](VERIFICATION.md) lists what is still to run.
 
 ### Writing a kit
@@ -1739,6 +1805,19 @@ and what has not been run live yet.
   untrusted input: do not run them, and do not feed them to an agent without reading them. `stage down` deletes
   the task but never its takes, so `~/.scoring-stage/takes/` grows until you clear it.
 - On a host file system that ignores case, a take with two names that differ only by case stops the copy.
+- `books/claude-ollama` denies `/v1/**` on `api.anthropic.com:443` and `platform.claude.com:443` rather than blocking
+  those hosts outright, because a host-wide deny blocks `claude-mixin`'s own provisioning. Non-`/v1` paths that
+  `claude-mixin` allows on Anthropic's hosts remain reachable from the sandbox (and receive a global `anthropic`
+  OAuth secret when `--allow-global-secrets` is passed alongside an `anthropic` binding in `credentials.yaml`),
+  though `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` keeps Claude Code itself off them during normal turns.
+- `books/claude-ollama-mixed` leaves `claude-mixin`'s Anthropic egress and credentials active so frontier `claude`
+  sessions and host-Ollama `claude` sessions can run side by side in one sandbox. Routing between Anthropic and host
+  Ollama is per-invocation `--model` wrapper logic rather than a proxy boundary: a process in the sandbox that calls
+  Anthropic directly, invokes `/usr/local/bin/claude.stage-real`, or passes an Anthropic `--model` name still reaches
+  Anthropic. Nested Anthropic `claude` calls spawned from an Ollama session scrub the wrapper's Ollama `ANTHROPIC_*`
+  overrides and fall back to `claude-mixin`'s on-disk login, because the wrapper does not stash caller
+  `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` environment values in the Ollama process. Use `books/claude-ollama`
+  when Anthropic `/v1/**` must be refused at the proxy.
 - A book's approval covers the files in its directory. Files its host commands read, and kits it uses from outside the
   directory can change without asking again.
 

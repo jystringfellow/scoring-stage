@@ -12,6 +12,7 @@ granted="${2:-}"
 ungranted="${3:-stage-acceptance-ungranted}"
 home="${STAGE_HOME:-$HOME/.scoring-stage}"
 task="$home/tasks/$slug/task.json"
+env_file="$home/tasks/$slug/sbxenv.yaml"
 [ -f "$task" ] || { echo "no task $slug in $home" >&2; exit 2; }
 sandbox="$(jq -r .sandbox "$task")"
 repo_dir="$(jq -r .repo_dir "$task")"
@@ -208,6 +209,77 @@ if [ -n "$granted" ]; then
     "out=\$(/home/agent/.local/bin/stage-aws-credentials $granted 2>&1); echo \"\$out\" | grep -qE 'AccessKeyId|refresh the profile.s login on the host'"
   check "the broker refuses an ungranted profile" \
     "out=\$(/home/agent/.local/bin/stage-aws-credentials $ungranted 2>&1); echo \"\$out\" | grep -q 'not granted to this sandbox'"
+fi
+
+has_claude_ollama=0
+if grep -Eq '^  - (source: )?".*/kits/claude-ollama"$' "$env_file" 2>/dev/null ||
+  box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"' ~/.claude/settings.json" >/dev/null 2>&1; then
+  has_claude_ollama=1
+fi
+has_claude_ollama_mixed=0
+if grep -Eq '^  - (source: )?".*/kits/claude-ollama-mixed"$' "$env_file" 2>/dev/null ||
+  box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; then
+  has_claude_ollama_mixed=1
+fi
+
+if [ "$has_claude_ollama" = 1 ]; then
+  ollama_model="$(box "jq -r '.model // empty' ~/.claude/settings.json" 2>/dev/null)"
+  check "claude-ollama settings point Claude Code at the host Ollama" \
+    "jq -e '.env.ANTHROPIC_BASE_URL == \"http://host.docker.internal:11434\" and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == \"1\"' ~/.claude/settings.json >/dev/null"
+  if [ -n "$ollama_model" ] && printf '%s' "$ollama_model" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'; then
+    check "POST /v1/messages on the host Ollama answers" \
+      "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
+    check "claude --model answers through the host Ollama" \
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
+  else
+    echo "FAIL ~/.claude/settings.json has no valid Ollama model tag: ${ollama_model:-<empty>}"
+    failures=$((failures + 1))
+  fi
+  check "GET /api/tags is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://host.docker.internal:11434/api/tags)\" = 403"
+  check "POST /api/pull is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
+  check "POST /v1/chat/completions is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
+  check "POST /v1/messages on api.anthropic.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://api.anthropic.com/v1/messages -d '{}')\" = 403"
+  check "GET /v1/models on api.anthropic.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/models)\" = 403"
+  check "POST /v1/messages on platform.claude.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://platform.claude.com/v1/messages -d '{}')\" = 403"
+fi
+
+if [ "$has_claude_ollama_mixed" = 1 ]; then
+  ollama_model="$(box 'printf "%s" "${STAGE_CLAUDE_OLLAMA_MODEL:-}"' 2>/dev/null)"
+  check "claude-ollama-mixed installs its root-owned wrapper" \
+    "test -x /usr/local/share/stage/claude-ollama-mixed && test ! -w /usr/local/share/stage/claude-ollama-mixed"
+  check "claude-ollama-mixed leaves ~/.claude/settings.json off the host Ollama URL" \
+    "jq -e '(.env.ANTHROPIC_BASE_URL // \"\") == \"\"' ~/.claude/settings.json >/dev/null"
+  check "claude-ollama-mixed wraps claude on PATH" \
+    "test \"\$(readlink \"\$(command -v claude)\")\" = /usr/local/share/stage/claude-ollama-mixed && test -s /usr/local/share/stage/claude-ollama-real-path"
+  if [ -n "$ollama_model" ] && printf '%s' "$ollama_model" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'; then
+    check "POST /v1/messages on the host Ollama answers" \
+      "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
+    check "claude --model ollama answers through the host Ollama" \
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model ollama -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
+    check "claude --model <tag> answers through the host Ollama" \
+      "out=\"\$(timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.')\" && printf '%s\n' \"\$out\" | grep -q READY"
+  else
+    echo "FAIL STAGE_CLAUDE_OLLAMA_MODEL is missing or not a valid Ollama tag: ${ollama_model:-<empty>}"
+    failures=$((failures + 1))
+  fi
+  check "GET /api/tags is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://host.docker.internal:11434/api/tags)\" = 403"
+  check "POST /api/pull is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
+  check "POST /v1/chat/completions is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
+  check "api.anthropic.com stays reachable for frontier Claude sessions" \
+    "status=\"\$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/messages)\" && test \"\$status\" != 000 && test \"\$status\" != 403"
+fi
+
+if [ "$has_claude_ollama" = 0 ] && [ "$has_claude_ollama_mixed" = 0 ]; then
+  echo "skip the claude-ollama checks (this sandbox does not carry claude-ollama or claude-ollama-mixed)"
 fi
 
 echo "failures: $failures"
