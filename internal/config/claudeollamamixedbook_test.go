@@ -328,6 +328,65 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 	if _, _, err := invoke("--model", "bad;id", "-p", "hi"); err == nil {
 		t.Error("wrapper accepted invalid Ollama model tag")
 	}
+
+	inlineOverride := `{"permissions":{"defaultMode":"plan"},"env":{"KEEP_ME":"yes","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-haiku-4-5","CLAUDE_CODE_OAUTH_TOKEN":"should-drop"}}`
+	gotInline, outInline, err := invoke("--settings", inlineOverride, "--model", "ollama", "-p", "hi")
+	if err != nil {
+		t.Fatalf("ollama with inline --settings failed: %v\n%s", err, outInline)
+	}
+	if len(gotInline.Args) < 2 || gotInline.Args[0] != "--settings" {
+		t.Fatalf("ollama with inline --settings produced unexpected args: %v", gotInline.Args)
+	}
+	var mergedInline struct {
+		Permissions map[string]any    `json:"permissions"`
+		Env         map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal([]byte(gotInline.Args[1]), &mergedInline); err != nil {
+		t.Fatalf("unmarshal merged inline --settings %q: %v", gotInline.Args[1], err)
+	}
+	if mergedInline.Permissions["defaultMode"] != "plan" || mergedInline.Env["KEEP_ME"] != "yes" {
+		t.Errorf("merged inline --settings lost caller fields: %+v", mergedInline)
+	}
+	if mergedInline.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" || mergedInline.Env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] != "gemma4:e4b" {
+		t.Errorf("merged inline --settings did not enforce Ollama routing: %v", mergedInline.Env)
+	}
+	if _, leaked := mergedInline.Env["CLAUDE_CODE_OAUTH_TOKEN"]; leaked {
+		t.Errorf("merged inline --settings retained CLAUDE_CODE_OAUTH_TOKEN: %v", mergedInline.Env)
+	}
+
+	settingsFile := filepath.Join(root, "caller-settings.json")
+	fileOriginal := `{"hooks":{"PreToolUse":[]},"env":{"FROM_FILE":"1","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_API_KEY":"caller-key"}}`
+	if err := os.WriteFile(settingsFile, []byte(fileOriginal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotFile, outFile, err := invoke("--settings="+settingsFile, "--model", "muse-local", "-p", "hi")
+	if err != nil {
+		t.Fatalf("ollama with file --settings= failed: %v\n%s", err, outFile)
+	}
+	diskAfter, err := os.ReadFile(settingsFile)
+	if err != nil || string(diskAfter) != fileOriginal {
+		t.Fatalf("wrapper mutated caller settings file on disk: %q err=%v", diskAfter, err)
+	}
+	if len(gotFile.Args) < 1 || !strings.HasPrefix(gotFile.Args[0], "--settings={") {
+		t.Fatalf("ollama with file --settings= did not rewrite to inline merged JSON: %v", gotFile.Args)
+	}
+	var mergedFile struct {
+		Hooks map[string]any    `json:"hooks"`
+		Env   map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(gotFile.Args[0], "--settings=")), &mergedFile); err != nil {
+		t.Fatalf("unmarshal merged file --settings %q: %v", gotFile.Args[0], err)
+	}
+	if _, ok := mergedFile.Hooks["PreToolUse"]; !ok || mergedFile.Env["FROM_FILE"] != "1" {
+		t.Errorf("merged file --settings lost caller fields: %+v", mergedFile)
+	}
+	if mergedFile.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" || mergedFile.Env["ANTHROPIC_API_KEY"] != "ollama" || mergedFile.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "muse-local" {
+		t.Errorf("merged file --settings did not enforce Ollama routing: %v", mergedFile.Env)
+	}
+
+	if _, _, err := invoke("--settings", filepath.Join(root, "missing-settings.json"), "--model", "ollama", "-p", "hi"); err == nil {
+		t.Error("wrapper accepted unreadable --settings file on Ollama invocation")
+	}
 }
 
 func TestTheClaudeOllamaMixedWrapperScrubsOllamaRoutingAndCredentialsForNestedAnthropicCalls(t *testing.T) {

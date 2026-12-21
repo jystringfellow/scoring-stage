@@ -65,13 +65,19 @@ capabilities:
                 "--json-schema", "--max-budget-usd", "-n", "--name", "--output-format",
                 "--permission-mode", "--permission-prompt-tool", "--permission-prompts",
                 "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix",
-                "--session-id", "--setting-sources", "--settings", "--system-prompt",
+                "--session-id", "--setting-sources", "--system-prompt",
                 "--system-prompt-file", "--system-prompt-snapshot",
             }
             VARIADIC_FLAGS = {
                 "--add-dir", "--allowedTools", "--allowed-tools", "--betas",
                 "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config", "--tools",
             }
+            DROPPED_PROVIDER_ENV_KEYS = (
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            )
 
 
             def is_anthropic_model(raw: str) -> bool:
@@ -135,6 +141,45 @@ capabilities:
                 return clean
 
 
+            def merge_ollama_settings(raw: str, ollama_env: dict) -> str:
+                stripped = raw.lstrip()
+                parsed = None
+                if stripped.startswith("{"):
+                    try:
+                        parsed = json.loads(raw)
+                    except ValueError as exc:
+                        if not os.path.isfile(raw):
+                            sys.stderr.write(f"stage-claude-ollama-mixed: invalid --settings JSON: {exc}\n")
+                            sys.exit(2)
+                if parsed is None:
+                    try:
+                        with open(raw, encoding="utf-8") as handle:
+                            parsed = json.load(handle)
+                    except (OSError, ValueError) as exc:
+                        sys.stderr.write(f"stage-claude-ollama-mixed: cannot read --settings {raw!r}: {exc}\n")
+                        sys.exit(2)
+                if not isinstance(parsed, dict):
+                    sys.stderr.write("stage-claude-ollama-mixed: --settings must be a JSON object\n")
+                    sys.exit(2)
+
+                existing_env = parsed.get("env")
+                if existing_env is None:
+                    merged_env = {}
+                elif isinstance(existing_env, dict):
+                    merged_env = dict(existing_env)
+                else:
+                    sys.stderr.write("stage-claude-ollama-mixed: --settings env must be a JSON object\n")
+                    sys.exit(2)
+
+                for drop in DROPPED_PROVIDER_ENV_KEYS:
+                    merged_env.pop(drop, None)
+                merged_env.update(ollama_env)
+
+                merged = dict(parsed)
+                merged["env"] = merged_env
+                return json.dumps(merged)
+
+
             def main() -> None:
                 with open(RECORD_PATH, encoding="utf-8") as handle:
                     real_claude = handle.read().strip()
@@ -142,7 +187,8 @@ capabilities:
                 args = list(sys.argv[1:])
                 model_value = None
                 model_slot = None
-                has_settings_flag = False
+                settings_slots = []
+                dangling_settings = False
 
                 i = 0
                 while i < len(args):
@@ -154,8 +200,18 @@ capabilities:
                             break
                         i += 1
                         continue
-                    if token == "--settings" or token.startswith("--settings="):
-                        has_settings_flag = True
+                    if token == "--settings":
+                        if i + 1 < len(args):
+                            settings_slots.append(("next", i + 1, args[i + 1]))
+                            i += 2
+                            continue
+                        dangling_settings = True
+                        i += 1
+                        continue
+                    elif token.startswith("--settings="):
+                        settings_slots.append(("eq", i, token.split("=", 1)[1]))
+                        i += 1
+                        continue
                     if token == "--model":
                         if i + 1 < len(args):
                             model_value = args[i + 1]
@@ -211,12 +267,7 @@ capabilities:
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 }
                 child_env = dict(os.environ)
-                for drop in (
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                    "CLAUDE_CODE_USE_BEDROCK",
-                    "CLAUDE_CODE_USE_VERTEX",
-                    "CLAUDE_CODE_USE_FOUNDRY",
-                ):
+                for drop in DROPPED_PROVIDER_ENV_KEYS:
                     child_env.pop(drop, None)
                 child_env.update(ollama_env)
                 child_env["STAGE_CLAUDE_OLLAMA_ROUTED"] = "1"
@@ -226,7 +277,17 @@ capabilities:
                 else:
                     child_env["STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL"] = "1"
 
-                if not has_settings_flag:
+                if dangling_settings:
+                    sys.stderr.write("stage-claude-ollama-mixed: --settings requires a value\n")
+                    sys.exit(2)
+                if settings_slots:
+                    for kind, index, raw_settings in settings_slots:
+                        merged_json = merge_ollama_settings(raw_settings, ollama_env)
+                        if kind == "next":
+                            args[index] = merged_json
+                        else:
+                            args[index] = f"--settings={merged_json}"
+                else:
                     args = ["--settings", json.dumps({"env": ollama_env}), *args]
 
                 os.execve(real_claude, [real_claude, *args], child_env)
