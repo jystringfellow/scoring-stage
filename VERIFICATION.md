@@ -833,3 +833,56 @@ Checked:
 - Not checked: the allow-only claude-ollama kit creating a sandbox, a loopback Ollama answering through the host
   endpoint, whether `POST /v1/messages` alone suffices for a full Claude Code session, or `--model` switching
   between two pulled models in a running sandbox.
+
+## 2026-12-21: the claude-ollama book end to end, with a bounded `/v1/**` deny and startup settings merge
+
+- **sbx:** 0.55.0 (`4e3a1998da25`), macOS; Ollama 0.40.23 listening on `127.0.0.1:11434` only (`lsof -nP -iTCP:11434`).
+- **stage:** branch `feat/ollama-book` on top of `6e791ff`, built to a temporary binary with the changes below.
+  Each probe used its own `STAGE_HOME` under `/tmp`, `[github] mode = "none"`,
+  `[secrets.copilot] command = "echo stage-probe-dummy"`, `[agent.claude]` pinning `docker.io/sbx/claude-mixin:2.1.319`
+  with `bindings = {}`, and the `claude-ollama` book given by path with `args = {"claude-ollama" = {model = ...}}` on
+  this repository (`--approve-repo-config --allow-global-secrets`).
+- **Credentials:** stage set no real secret (`github` off, `copilot` dummy, `anthropic` unbound in the env file),
+  while sbx's global `anthropic` and `openai` OAuth secrets and existing `credentials.yaml` bindings were present on
+  the machine under `--allow-global-secrets`.
+- **Shared state:** `~/.config/sbx/credentials.yaml` was copied before the first probe (sha256
+  `4998c033b4b70e066939e87ed0f223fea6dee62917823758bc7a58e2ce021008`) and had the same sha256 afterwards. Every
+  probe sandbox was removed with `stage down`, leaving the machine's nine stopped sandboxes and secret listing
+  unchanged. A probe Ollama alias (`muse-local`) and a non-tool probe model (`gemma3:270m`) were removed afterwards.
+
+Checked across three sandboxes:
+
+- **A bounded `/v1/**` deny on Anthropic's hosts passes `claude-mixin` provisioning and blocks Anthropic API calls.**
+  Denying `GET`, `HEAD`, `POST`, `PUT`, `PATCH` and `DELETE` on `/v1/**` for `api.anthropic.com:443` and
+  `platform.claude.com:443` let `claude-mixin` finish its provisioning request to `api.anthropic.com:443` and bring
+  the sandbox up. Inside the running sandbox, `POST https://api.anthropic.com/v1/messages`,
+  `GET https://api.anthropic.com/v1/models` and `POST https://platform.claude.com/v1/messages` all returned `403`
+  ("Denied by local rule" in `sbx policy log`), despite the global `anthropic` OAuth secret on the machine.
+- **Local kit `install` hooks run before `claude-mixin`, while `/home/agent/.claude` is root-owned, and `claude-mixin`
+  overwrites `~/.claude/settings.json` during its own `install`.**
+  - Sandbox 1, with `claude-ollama`'s settings merge in `install` as `user: agent`, failed during kit apply with
+    `PermissionError: [Errno 13] Permission denied: '/home/agent/.claude/settings.json'`, because `/home/agent/.claude`
+    is created root-owned for the read-only `/home/agent/.claude/skills` mount before `claude-mixin`'s own root
+    `chown` step runs.
+  - Sandbox 2 added a root `chown agent:agent /home/agent/.claude` step in `install` and came up, but
+    `claude-mixin`'s later `Seed Claude settings.json from the surfaced auth mode` install step replaced
+    `~/.claude/settings.json` with its own hooks, `statusLine` and `bypassPermissions`, dropping `claude-ollama`'s
+    `env` and `model`.
+  - Sandbox 3 moved `claude-ollama`'s settings merge to `startup` (keeping the non-recursive root `chown` in
+    `install`). `startup` ran before `stage up` returned, and `~/.claude/settings.json` held both `claude-mixin`'s
+    hooks and `bypassPermissions` and `claude-ollama`'s `env` and `model` (`llama3.2:1b`, passed via book `args`).
+- **Loopback Ollama answers through `host.docker.internal:11434`, and other Ollama endpoints stay refused.** With
+  Ollama bound only to `127.0.0.1:11434`, `POST http://host.docker.internal:11434/v1/messages` returned `200`, while
+  `GET /api/tags`, `POST /api/pull` and `POST /v1/chat/completions` on `http://host.docker.internal:11434` all
+  returned `403` from the proxy.
+- **Claude Code requires a tool-capable Ollama model, switches models via `--model`, and makes no Anthropic requests
+  during turns.** Against `gemma3:270m`, `claude -p` reached Ollama and failed with HTTP `400`
+  (`does not support tools`), because Claude Code sends tool definitions on normal turns. Against `llama3.2:1b` and a
+  second tag `muse-local`, `claude -p` and `claude --model muse-local -p` both exited `0` through host Ollama, with
+  no new `api.anthropic.com:443` entries in `sbx policy log`.
+- **`tests/acceptance.sh`** passed all 25 checks (`failures: 0`), including the secret scan (58,606 strings, all
+  canaries found), host Ollama `POST /v1/messages`, `claude --model` with the `Read` tool enabled answering `READY`,
+  and `403` refusals on `/api/tags`, `/api/pull`, `/v1/chat/completions`, `api.anthropic.com/v1/messages`,
+  `api.anthropic.com/v1/models` and `platform.claude.com/v1/messages`.
+- Not checked: fetching `books/claude-ollama` by GitHub tag reference, or a multi-round `km run` ensemble using a
+  larger coding model in Ollama.

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/jystringfellow/scoring-stage/internal/testutil"
@@ -77,15 +78,22 @@ func TestTheClaudeOllamaLibraryBookIsOneLocalKitWithNoSecretsOrBindings(t *testi
 	if len(book.secrets) != 0 || len(book.bindings) != 0 {
 		t.Fatalf("claude-ollama book sets secrets %v or bindings %v; it needs no credential", book.secrets, book.bindings)
 	}
+	home := homeWith(t, `books = ["`+Resolve("../../books/claude-ollama")+`"]
+
+[aws.secrets_manager]
+dev = ["app/config"]
+`)
+	composition := composeWith(t, load(t, home), Selection{Books: []string{"claude-ollama"}})
+	if !reflect.DeepEqual(composition.Books, []string{"claude-ollama"}) {
+		t.Fatalf("books = %v, want claude-ollama", composition.Books)
+	}
 }
 
-func TestTheClaudeOllamaKitAllowsOnlyTheAnthropicMessagesEndpointOnTheHost(t *testing.T) {
+func TestTheClaudeOllamaKitAllowsOnlyMessagesOnHostOllamaAndDeniesAnthropicV1(t *testing.T) {
+	book, spec := claudeOllamaExampleBook(t), claudeOllamaExampleKit(t)
 	network := claudeOllamaExampleCapability(t, "com.docker.sandbox/network-policy@2")
 	if _, ok := network["install"]; ok {
 		t.Errorf("claude-ollama kit needs no install egress: %v", network)
-	}
-	if _, ok := network["runtime"].(map[string]any)["deny"]; ok {
-		t.Errorf("claude-ollama kit must not deny Anthropic hosts: a deny blocks the claude mixin's own provisioning (VERIFICATION.md, 2026-12-21)")
 	}
 	runtime, ok := network["runtime"].(map[string]any)
 	if !ok {
@@ -95,18 +103,47 @@ func TestTheClaudeOllamaKitAllowsOnlyTheAnthropicMessagesEndpointOnTheHost(t *te
 	if !ok || len(allow) != 1 {
 		t.Fatalf("runtime allow = %v, want one bounded entry", runtime["allow"])
 	}
-	entry, ok := allow[0].(map[string]any)
+	allowEntry, ok := allow[0].(map[string]any)
 	if !ok {
 		t.Fatalf("runtime allow entry = %v, want hosts, methods and paths", allow[0])
 	}
-	if got := entry["hosts"]; len(got.([]any)) != 1 || got.([]any)[0] != "localhost:11434" {
-		t.Errorf("hosts = %v, want only localhost:11434", got)
+	if !reflect.DeepEqual(allowEntry["hosts"], []any{"localhost:11434"}) {
+		t.Errorf("allow hosts = %v, want only localhost:11434", allowEntry["hosts"])
 	}
-	if got := entry["methods"]; len(got.([]any)) != 1 || got.([]any)[0] != "POST" {
-		t.Errorf("methods = %v, want only POST", got)
+	if !reflect.DeepEqual(allowEntry["methods"], []any{"POST"}) {
+		t.Errorf("allow methods = %v, want only POST", allowEntry["methods"])
 	}
-	if got := entry["paths"]; len(got.([]any)) != 1 || got.([]any)[0] != "/v1/messages" {
-		t.Errorf("paths = %v, want only /v1/messages", got)
+	if !reflect.DeepEqual(allowEntry["paths"], []any{"/v1/messages"}) {
+		t.Errorf("allow paths = %v, want only /v1/messages", allowEntry["paths"])
+	}
+
+	deny, ok := runtime["deny"].([]any)
+	if !ok || len(deny) != 1 {
+		t.Fatalf("runtime deny = %v, want one bounded entry refusing Anthropic /v1/**", runtime["deny"])
+	}
+	denyEntry, ok := deny[0].(map[string]any)
+	if !ok {
+		t.Fatalf("runtime deny entry = %v, want bounded hosts, methods and paths so claude-mixin provisioning still succeeds", deny[0])
+	}
+	if !reflect.DeepEqual(denyEntry["hosts"], []any{"api.anthropic.com:443", "platform.claude.com:443"}) {
+		t.Errorf("deny hosts = %v, want api.anthropic.com:443 and platform.claude.com:443", denyEntry["hosts"])
+	}
+	if !reflect.DeepEqual(denyEntry["methods"], []any{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}) {
+		t.Errorf("deny methods = %v, want GET, HEAD, POST, PUT, PATCH and DELETE", denyEntry["methods"])
+	}
+	if !reflect.DeepEqual(denyEntry["paths"], []any{"/v1/**"}) {
+		t.Errorf("deny paths = %v, want only /v1/**", denyEntry["paths"])
+	}
+
+	for _, host := range []string{"localhost:11434", "api.anthropic.com", "platform.claude.com"} {
+		if !strings.Contains(book.Description, host) || !strings.Contains(spec.Description, host) {
+			t.Errorf("descriptions must name %s:\nbook: %s\nkit:  %s", host, book.Description, spec.Description)
+		}
+	}
+	for _, overstated := range []string{"runtime access only to", "the sandbox may send only"} {
+		if strings.Contains(book.Description, overstated) || strings.Contains(spec.Description, overstated) {
+			t.Errorf("description overstates additive mixin policy with %q", overstated)
+		}
 	}
 }
 
@@ -126,7 +163,7 @@ func TestTheClaudeOllamaKitTakesItsModelAsAnArgument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, model := range []string{argument.Default, "muse-local", "qwen2.5-coder:32b", "registry.example.com/team/model:1.0"} {
+	for _, model := range []string{argument.Default, "muse-local", "gemma4:e4b", "registry.example.com/team/model:1.0"} {
 		if !pattern.MatchString(model) {
 			t.Errorf("refused model %q", model)
 		}
@@ -136,38 +173,54 @@ func TestTheClaudeOllamaKitTakesItsModelAsAnArgument(t *testing.T) {
 			t.Errorf("accepted invalid model %q", model)
 		}
 	}
+	home := homeWith(t, `books = [{source = "`+Resolve("../../books/claude-ollama")+`", args = {"claude-ollama" = {model = "gemma4:e4b"}}}]`)
+	composition := composeWith(t, load(t, home), Selection{Books: []string{"claude-ollama"}})
+	if got := kitArgs(t, composition, "claude-ollama"); !reflect.DeepEqual(got, map[string]any{"model": "gemma4:e4b"}) {
+		t.Errorf("claude-ollama kit args = %v, want model gemma4:e4b", got)
+	}
 }
 
-func TestTheClaudeOllamaKitPointsClaudeCodeAtTheHostOllamaWithoutAnthropic(t *testing.T) {
+func TestTheClaudeOllamaKitMergesHostOllamaSettingsAtStartupAfterChowningClaudeDir(t *testing.T) {
 	lifecycle := claudeOllamaExampleCapability(t, "com.docker.sandbox/lifecycle@1")
-	if len(lifecycle) != 1 {
-		t.Fatalf("lifecycle = %v, want only install", lifecycle)
+	if len(lifecycle) != 2 {
+		t.Fatalf("lifecycle = %v, want install and startup", lifecycle)
 	}
-	steps, ok := lifecycle["install"].([]any)
-	if !ok || len(steps) != 1 {
-		t.Fatalf("install = %v, want one step", lifecycle["install"])
+	installSteps, ok := lifecycle["install"].([]any)
+	if !ok || len(installSteps) != 1 {
+		t.Fatalf("install = %v, want one root ownership step", lifecycle["install"])
 	}
-	step, ok := steps[0].(map[string]any)
+	installStep, ok := installSteps[0].(map[string]any)
+	if !ok || installStep["user"] != "0" {
+		t.Fatalf("install step = %v, want user \"0\"", installSteps[0])
+	}
+	installCmd, _ := installStep["command"].(string)
+	if !strings.Contains(installCmd, "chown agent:agent /home/agent/.claude") || strings.Contains(installCmd, "chown -R") {
+		t.Errorf("install command = %q, want non-recursive chown of /home/agent/.claude", installCmd)
+	}
+
+	startupSteps, ok := lifecycle["startup"].([]any)
+	if !ok || len(startupSteps) != 1 {
+		t.Fatalf("startup = %v, want one settings merge step", lifecycle["startup"])
+	}
+	startupStep, ok := startupSteps[0].(map[string]any)
 	if !ok {
-		t.Fatalf("install step = %v, want a mapping", steps[0])
+		t.Fatalf("startup step = %v, want a mapping", startupSteps[0])
 	}
-	if step["user"] != "agent" {
-		t.Errorf("install runs as %v, want agent", step["user"])
+	if startupStep["user"] != "agent" {
+		t.Errorf("startup runs as %v, want agent", startupStep["user"])
 	}
-	env, ok := step["env"].([]any)
+	env, ok := startupStep["env"].([]any)
 	if !ok || len(env) != 1 || env[0] != "STAGE_CLAUDE_OLLAMA_MODEL" {
-		t.Errorf("install env = %v, want only STAGE_CLAUDE_OLLAMA_MODEL", step["env"])
+		t.Errorf("startup env = %v, want only STAGE_CLAUDE_OLLAMA_MODEL", startupStep["env"])
 	}
-	runClaudeOllamaInstall(t, "qwen-local", `{"theme": "dark", "env": {"KEEP_ME": "yes"}}`)
-	runClaudeOllamaInstall(t, "muse-local", "")
+	runClaudeOllamaStartup(t, "gemma4:e4b", `{"themeId": 1, "permissions": {"defaultMode": "bypassPermissions"}, "env": {"KEEP_ME": "yes"}}`)
+	runClaudeOllamaStartup(t, "muse-local", "")
 }
 
-// runClaudeOllamaInstall runs the kit's install hook against a temporary HOME
-// seeded with settings, and asserts the settings it writes.
-func runClaudeOllamaInstall(t *testing.T, model, seed string) {
+func runClaudeOllamaStartup(t *testing.T, model, seed string) {
 	t.Helper()
 	lifecycle := claudeOllamaExampleCapability(t, "com.docker.sandbox/lifecycle@1")
-	steps := lifecycle["install"].([]any)
+	steps := lifecycle["startup"].([]any)
 	command, _ := steps[0].(map[string]any)["command"].(string)
 	home := t.TempDir()
 	if seed != "" {
@@ -182,7 +235,7 @@ func runClaudeOllamaInstall(t *testing.T, model, seed string) {
 	run := exec.Command("sh", "-c", command)
 	run.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "STAGE_CLAUDE_OLLAMA_MODEL=" + model}
 	if output, err := run.CombinedOutput(); err != nil {
-		t.Fatalf("install for %s: %v\n%s", model, err, output)
+		t.Fatalf("startup for %s: %v\n%s", model, err, output)
 	}
 	written, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
 	if err != nil {
@@ -190,7 +243,7 @@ func runClaudeOllamaInstall(t *testing.T, model, seed string) {
 	}
 	var settings map[string]any
 	if err := json.Unmarshal(written, &settings); err != nil {
-		t.Fatalf("install wrote unreadable settings: %v\n%s", err, written)
+		t.Fatalf("startup wrote unreadable settings: %v\n%s", err, written)
 	}
 	if settings["model"] != model {
 		t.Errorf("model = %v, want %s", settings["model"], model)
@@ -210,8 +263,9 @@ func runClaudeOllamaInstall(t *testing.T, model, seed string) {
 		}
 	}
 	if seed != "" {
-		if settings["theme"] != "dark" || env["KEEP_ME"] != "yes" {
-			t.Errorf("install dropped existing settings: %s", written)
+		permissions, _ := settings["permissions"].(map[string]any)
+		if settings["themeId"] != float64(1) || permissions["defaultMode"] != "bypassPermissions" || env["KEEP_ME"] != "yes" {
+			t.Errorf("startup dropped claude-mixin or existing settings: %s", written)
 		}
 	}
 }
@@ -227,8 +281,6 @@ bindings = {}
 `)
 }
 
-// composedClaudeOllamaRuntime returns the network-policy runtime of the
-// claude-ollama kit as composed into the sandbox.
 func composedClaudeOllamaRuntime(t *testing.T, composition *Composition) map[string]any {
 	t.Helper()
 	for _, kit := range composition.Kits {
@@ -252,7 +304,7 @@ func composedClaudeOllamaRuntime(t *testing.T, composition *Composition) map[str
 	return nil
 }
 
-func TestComposingClaudeOllamaWithClearedClaudeBindingsGrantsNoAnthropicCredential(t *testing.T) {
+func TestComposingClaudeOllamaDeniesAnthropicV1AndGrantsNoAnthropicCredentialWhenCleared(t *testing.T) {
 	settings := load(t, claudeOllamaHome(t, `"claude"`))
 	composition := composeWith(t, settings, Selection{Books: []string{"claude-ollama"}})
 	if !reflect.DeepEqual(composition.Books, []string{"claude-ollama"}) {
@@ -265,32 +317,37 @@ func TestComposingClaudeOllamaWithClearedClaudeBindingsGrantsNoAnthropicCredenti
 		t.Errorf("composition sets an anthropic secret: %v", composition.Secrets)
 	}
 	runtime := composedClaudeOllamaRuntime(t, composition)
-	if _, ok := runtime["deny"]; ok {
-		t.Errorf("composed kit denies hosts: %v; a deny blocks the claude mixin's provisioning", runtime["deny"])
-	}
 	allow, _ := runtime["allow"].([]any)
 	if len(allow) != 1 {
 		t.Fatalf("composed kit allow = %v, want only the host Ollama endpoint", runtime["allow"])
 	}
+	deny, _ := runtime["deny"].([]any)
+	if len(deny) != 1 || !reflect.DeepEqual(deny[0].(map[string]any)["paths"], []any{"/v1/**"}) {
+		t.Fatalf("composed kit deny = %v, want bounded /v1/** deny on Anthropic hosts", runtime["deny"])
+	}
 }
 
-func TestComposingClaudeOllamaWithCodexAndAntigravityLeavesTheirInferenceAlone(t *testing.T) {
-	settings := load(t, claudeOllamaHome(t, `"claude", "codex", "agy"`))
+func TestComposingClaudeOllamaWithCodexCopilotAndAntigravityLeavesTheirInferenceAlone(t *testing.T) {
+	settings := load(t, claudeOllamaHome(t, `"claude", "codex", "copilot", "agy"`))
 	composition := composeWith(t, settings, Selection{Books: []string{"claude-ollama"}})
-	if !reflect.DeepEqual(composition.Agents, []string{"claude", "codex", "agy"}) {
+	if !reflect.DeepEqual(composition.Agents, []string{"claude", "codex", "copilot", "agy"}) {
 		t.Fatalf("agents = %v", composition.Agents)
 	}
-	if _, ok := composition.Bindings["openai"]; !ok {
-		t.Errorf("composition lost the codex openai binding: %v", composition.Bindings)
+	for _, service := range []string{"openai", "copilot"} {
+		if _, ok := composition.Bindings[service]; !ok {
+			t.Errorf("composition lost the %s binding: %v", service, composition.Bindings)
+		}
 	}
 	if _, ok := composition.Bindings["anthropic"]; ok {
-		t.Errorf("composition binds anthropic beside codex and agy: %v", composition.Bindings)
+		t.Errorf("composition binds anthropic beside codex, copilot and agy: %v", composition.Bindings)
 	}
-	// The kit adds only the Ollama allow; it grants and refuses nothing of
-	// codex's or agy's, so their kits keep their own inference endpoints.
 	runtime := composedClaudeOllamaRuntime(t, composition)
 	allow, _ := runtime["allow"].([]any)
 	if len(allow) != 1 || allow[0].(map[string]any)["hosts"].([]any)[0] != "localhost:11434" {
 		t.Errorf("composed kit allow = %v, want only localhost:11434", runtime["allow"])
+	}
+	deny, _ := runtime["deny"].([]any)
+	if len(deny) != 1 || !reflect.DeepEqual(deny[0].(map[string]any)["hosts"], []any{"api.anthropic.com:443", "platform.claude.com:443"}) {
+		t.Errorf("composed kit deny = %v, want only Anthropic hosts", runtime["deny"])
 	}
 }

@@ -211,14 +211,17 @@ if [ -n "$granted" ]; then
 fi
 
 if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"' ~/.claude/settings.json" >/dev/null 2>&1; then
-  ollama_model="$(box "jq -r .model ~/.claude/settings.json" 2>/dev/null)"
+  ollama_model="$(box "jq -r '.model // empty' ~/.claude/settings.json" 2>/dev/null)"
   check "claude-ollama settings point Claude Code at the host Ollama" \
     "jq -e '.env.ANTHROPIC_BASE_URL == \"http://host.docker.internal:11434\" and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == \"1\"' ~/.claude/settings.json >/dev/null"
-  if [ -n "$ollama_model" ]; then
+  if [ -n "$ollama_model" ] && printf '%s' "$ollama_model" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'; then
     check "POST /v1/messages on the host Ollama answers" \
-      "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 1, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
+      "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST http://host.docker.internal:11434/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'x-api-key: ollama' -d '{\"model\": \"$ollama_model\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with the word READY.\"}]}')\" = 200"
     check "claude --model answers through the host Ollama" \
-      "timeout 180 claude --model '$ollama_model' -p 'Reply with the word READY.' | grep -q READY"
+      "timeout 180 claude --system-prompt 'Reply with only the word READY.' --tools 'Read' --model '$ollama_model' -p 'Reply with the word READY.' | grep -q READY"
+  elif [ -n "$ollama_model" ]; then
+    echo "FAIL ~/.claude/settings.json model is not a valid Ollama tag: $ollama_model"
+    failures=$((failures + 1))
   else
     echo "skip the host Ollama inference checks (no model in ~/.claude/settings.json)"
   fi
@@ -228,6 +231,12 @@ if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"'
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/api/pull -d '{}')\" = 403"
   check "POST /v1/chat/completions is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
+  check "POST /v1/messages on api.anthropic.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://api.anthropic.com/v1/messages -d '{}')\" = 403"
+  check "GET /v1/models on api.anthropic.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/models)\" = 403"
+  check "POST /v1/messages on platform.claude.com is refused at the proxy" \
+    "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://platform.claude.com/v1/messages -d '{}')\" = 403"
 else
   echo "skip the claude-ollama checks (this sandbox's settings do not point at the host Ollama)"
 fi
