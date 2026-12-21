@@ -1405,6 +1405,7 @@ reference: nobody clones a books repository and nobody defines a short name.
 | [`books/dotnet`](books/dotnet) | The .NET SDK (channel 10.0) and any extra shared runtimes with `dotnet-install.sh`, and ICU and time zone data from Debian | `deb.debian.org`, `dhi.io`, `builds.dotnet.microsoft.com`, `ci.dot.net` | `api.nuget.org` and `*.nuget.org`, and on port 80 the certificate revocation hosts `dotnet restore` checks: `crl3.digicert.com`, `crl4.digicert.com`, `ocsp.digicert.com`, `crl.sectigo.com`, `s.symcb.com`, `s.symcd.com`, `ts-crl.ws.symantec.com`, `ts-ocsp.ws.symantec.com`, `www.microsoft.com` |
 | [`books/go`](books/go) | Go 1.27.3 from go.dev, and `gcc` and `libc6-dev` from Debian so `go test -race` runs | `deb.debian.org`, `security.debian.org`, `dhi.io`, `go.dev`, `dl.google.com`, `proxy.golang.org`, `sum.golang.org` | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` (module archives the proxy serves from Cloud Storage) |
 | [`books/python`](books/python) | uv from PyPI in a venv, and Python 3.12 through uv; no compiler | `pypi.org`, `files.pythonhosted.org`, and GET only to `github.com:443` under `/astral-sh/python-build-standalone/releases/download/**` and to `release-assets.githubusercontent.com:443` | `pypi.org`, `files.pythonhosted.org` |
+| [`books/ollama`](books/ollama) | Nothing installed; `~/.claude/settings.json` pointing Claude Code at Ollama on the host, with the `model` argument for every tier | none | `POST /v1/messages` only, on `localhost:11434` (the host endpoint) |
 
 None of the books sets a secret, a binding or an AWS profile, and none needs a credential. Their grants add to
 those of the sandbox's other kits.
@@ -1448,6 +1449,7 @@ Each kit takes its tool's version as an argument, so one version of a book serve
 | `books/python` | `python` | `python` | `3.12` | `major.minor` or `major.minor.patch` |
 | `books/dotnet` | `dotnet` | `sdkChannel` | `10.0` | `major.minor` |
 | `books/dotnet` | `dotnet` | `runtimes` | none | space-separated `runtime:channel` pairs, such as `aspnetcore:8.0` |
+| `books/ollama` | `ollama` | `model` | `llama3.2` | Ollama model names, such as `llama3.2`, `qwen2.5-coder:32b` or `muse-local` |
 
 Set them where the book is named (see Arguments under [Books by reference](#books-by-reference)); a book named
 without them uses the defaults. A repository that needs the .NET 11 SDK and the ASP.NET Core 8 runtime:
@@ -1464,10 +1466,27 @@ repositories need to set differently.
 Python builds can be downloaded only during installation; change the argument and recreate the sandbox when
 another version is needed.
 
+The Ollama book needs Ollama on the host before the sandbox starts: the model pulled (`ollama pull <model>`,
+or an alias such as `ollama create muse-local --from <model>`), and Ollama listening beyond loopback, for
+example `OLLAMA_HOST=0.0.0.0:11434` with `OLLAMA_NO_CLOUD=1`, since `localhost` inside the sandbox is the
+sandbox, not the host. The kit allows only `POST /v1/messages` on the host endpoint, so Ollama's native
+`/api` endpoints, including model management, stay unreachable. Do not list `~/.claude/settings.json` as
+[gear](#gear): gear is copied after the kit's install and replaces the file the kit wrote. To keep a
+local-only sandbox from falling back to Anthropic if that file is ever lost, redefine the agent in your own
+config with its binding cleared:
+
+```toml
+[agent.claude]
+kit = "docker.io/sbx/claude-mixin:2.1.319"   # the built-in kit, pinned as in the agent table
+bindings = {}                                  # no anthropic binding for this agent
+```
+
 What has been run: the Python book ran in a sandbox, given by path, on 2026-11-13. The Go book has not been run in
 a sandbox as a book. Its kit is the one this repository's own `.scoring-stage/config.toml` names. The .NET book has
-not been run in a sandbox from this repository. None has been used by reference in a sandbox;
-[VERIFICATION.md](VERIFICATION.md) lists what is still to run.
+not been run in a sandbox from this repository. The Ollama book has not been run in a sandbox; the kit's
+install script has only been run against a fake home, and whether sbx enforces the bounded host rule and
+Claude Code needs any endpoint beside `POST /v1/messages` are still to check live. None has been used by
+reference in a sandbox; [VERIFICATION.md](VERIFICATION.md) lists what is still to run.
 
 ### Writing a kit
 

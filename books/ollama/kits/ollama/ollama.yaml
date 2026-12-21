@@ -1,0 +1,68 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: Ollama
+description: >-
+  Claude Code against Ollama on the host. At runtime the sandbox may send
+  only POST /v1/messages to localhost:11434, the host inference endpoint
+  that sbx matches as host.docker.internal; Ollama's native /api endpoints
+  stay unreachable. Install writes ~/.claude/settings.json so Claude Code
+  uses that endpoint, with the model argument for every tier, instead of
+  Anthropic. No install egress, no secrets, no bindings and no credentials.
+  The model must already be pulled on the host, and Ollama must listen
+  beyond loopback, such as OLLAMA_HOST=0.0.0.0:11434, for the host
+  endpoint to reach it.
+
+args:
+  model:
+    default: "llama3.2"
+    pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]*$'
+    description: Ollama model tag used for every Claude Code tier, such as llama3.2 or qwen2.5-coder:32b
+    env: STAGE_OLLAMA_MODEL
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@2
+    config:
+      runtime:
+        allow:
+          - hosts: ["localhost:11434"]
+            methods: [POST]
+            paths: ["/v1/messages"]
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            mkdir -p "$HOME/.claude"
+            python3 - <<'PY'
+            import json, os
+            path = os.path.expanduser("~/.claude/settings.json")
+            try:
+                with open(path) as handle:
+                    settings = json.load(handle)
+            except (OSError, ValueError):
+                settings = {}
+            if not isinstance(settings, dict):
+                settings = {}
+            model = os.environ["STAGE_OLLAMA_MODEL"]
+            env = settings.setdefault("env", {})
+            if not isinstance(env, dict):
+                env = settings["env"] = {}
+            env.update({
+                "ANTHROPIC_BASE_URL": "http://host.docker.internal:11434",
+                "ANTHROPIC_API_KEY": "ollama",
+                "ANTHROPIC_AUTH_TOKEN": "ollama",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            })
+            settings["model"] = model
+            with open(path, "w") as handle:
+                json.dump(settings, handle, indent=2)
+                handle.write("\n")
+            PY
+          user: agent
+          env: [STAGE_OLLAMA_MODEL]
+          description: Point Claude Code at Ollama on the host with the model argument, merging into ~/.claude/settings.json
