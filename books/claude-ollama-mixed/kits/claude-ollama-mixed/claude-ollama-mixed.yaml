@@ -10,7 +10,8 @@ description: >-
   Anthropic egress and credentials active so frontier Claude sessions and
   local Ollama sessions can run side by side in one sandbox. Startup wraps
   claude while leaving ~/.claude/settings.json untouched: invocations with no
-  --model or an Anthropic model use Anthropic, and invocations with --model
+  --model or an Anthropic model use Anthropic (scrubbing any inherited Ollama
+  routing from a parent Ollama session), and invocations with --model
   ollama (resolved to the model argument) or a non-Anthropic Ollama tag use
   http://host.docker.internal:11434. No install egress, no secrets and no
   bindings of its own. Pull a tool-capable model on the host first; use the
@@ -47,6 +48,8 @@ capabilities:
             import sys
 
             RECORD_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-ollama-real-path")
+            OLLAMA_BASE_URL = "http://host.docker.internal:11434"
+            OLLAMA_DUMMY_CREDENTIAL = "ollama"
             TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
             CONTEXT_SUFFIX = re.compile(r"\[[0-9]+m\]$")
             ANTHROPIC_ALIASES = {"default", "opus", "sonnet", "haiku", "fable", "opusplan"}
@@ -98,6 +101,36 @@ capabilities:
                 return stripped
 
 
+            def scrub_ollama_env():
+                routed = os.environ.get("STAGE_CLAUDE_OLLAMA_ROUTED") == "1"
+                ollama_url = os.environ.get("ANTHROPIC_BASE_URL") == OLLAMA_BASE_URL
+                if not routed and not ollama_url:
+                    return None
+
+                clean = dict(os.environ)
+                routed_model = clean.pop("STAGE_CLAUDE_OLLAMA_ROUTED_MODEL", None)
+                set_nonessential = clean.pop("STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL", None) == "1"
+                clean.pop("STAGE_CLAUDE_OLLAMA_ROUTED", None)
+
+                if clean.get("ANTHROPIC_BASE_URL") == OLLAMA_BASE_URL:
+                    clean.pop("ANTHROPIC_BASE_URL", None)
+                if clean.get("ANTHROPIC_API_KEY") == OLLAMA_DUMMY_CREDENTIAL:
+                    clean.pop("ANTHROPIC_API_KEY", None)
+                if clean.get("ANTHROPIC_AUTH_TOKEN") == OLLAMA_DUMMY_CREDENTIAL:
+                    clean.pop("ANTHROPIC_AUTH_TOKEN", None)
+                for tier_key in (
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                ):
+                    tier_val = clean.get(tier_key)
+                    if tier_val is not None and (tier_val == routed_model or not is_anthropic_model(tier_val)):
+                        clean.pop(tier_key, None)
+                if (set_nonessential or not routed) and clean.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") == "1":
+                    clean.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+                return clean
+
+
             def main() -> None:
                 with open(RECORD_PATH, encoding="utf-8") as handle:
                     real_claude = handle.read().strip()
@@ -143,7 +176,10 @@ capabilities:
                     i += 1
 
                 if model_value is None or is_anthropic_model(model_value):
-                    os.execv(real_claude, [real_claude, *args])
+                    clean_env = scrub_ollama_env()
+                    if clean_env is None:
+                        os.execv(real_claude, [real_claude, *args])
+                    os.execve(real_claude, [real_claude, *args], clean_env)
 
                 resolved = resolve_ollama_model(model_value)
                 if not TAG_PATTERN.match(resolved):
@@ -157,10 +193,14 @@ capabilities:
                     else:
                         args[index] = f"--model={resolved}"
 
+                had_caller_nonessential = (
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" in os.environ
+                    and os.environ.get("STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL") != "1"
+                )
                 ollama_env = {
-                    "ANTHROPIC_BASE_URL": "http://host.docker.internal:11434",
-                    "ANTHROPIC_API_KEY": "ollama",
-                    "ANTHROPIC_AUTH_TOKEN": "ollama",
+                    "ANTHROPIC_BASE_URL": OLLAMA_BASE_URL,
+                    "ANTHROPIC_API_KEY": OLLAMA_DUMMY_CREDENTIAL,
+                    "ANTHROPIC_AUTH_TOKEN": OLLAMA_DUMMY_CREDENTIAL,
                     "ANTHROPIC_DEFAULT_OPUS_MODEL": resolved,
                     "ANTHROPIC_DEFAULT_SONNET_MODEL": resolved,
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL": resolved,
@@ -175,6 +215,12 @@ capabilities:
                 ):
                     child_env.pop(drop, None)
                 child_env.update(ollama_env)
+                child_env["STAGE_CLAUDE_OLLAMA_ROUTED"] = "1"
+                child_env["STAGE_CLAUDE_OLLAMA_ROUTED_MODEL"] = resolved
+                if had_caller_nonessential:
+                    child_env.pop("STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL", None)
+                else:
+                    child_env["STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL"] = "1"
 
                 if not has_settings_flag:
                     args = ["--settings", json.dumps({"env": ollama_env}), *args]

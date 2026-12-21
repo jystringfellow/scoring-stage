@@ -12,6 +12,7 @@ granted="${2:-}"
 ungranted="${3:-stage-acceptance-ungranted}"
 home="${STAGE_HOME:-$HOME/.scoring-stage}"
 task="$home/tasks/$slug/task.json"
+env_file="$home/tasks/$slug/sbxenv.yaml"
 [ -f "$task" ] || { echo "no task $slug in $home" >&2; exit 2; }
 sandbox="$(jq -r .sandbox "$task")"
 repo_dir="$(jq -r .repo_dir "$task")"
@@ -210,7 +211,18 @@ if [ -n "$granted" ]; then
     "out=\$(/home/agent/.local/bin/stage-aws-credentials $ungranted 2>&1); echo \"\$out\" | grep -q 'not granted to this sandbox'"
 fi
 
-if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"' ~/.claude/settings.json" >/dev/null 2>&1; then
+has_claude_ollama=0
+if grep -Eq '^  - (source: )?".*/kits/claude-ollama"$' "$env_file" 2>/dev/null ||
+  box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"' ~/.claude/settings.json" >/dev/null 2>&1; then
+  has_claude_ollama=1
+fi
+has_claude_ollama_mixed=0
+if grep -Eq '^  - (source: )?".*/kits/claude-ollama-mixed"$' "$env_file" 2>/dev/null ||
+  box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; then
+  has_claude_ollama_mixed=1
+fi
+
+if [ "$has_claude_ollama" = 1 ]; then
   ollama_model="$(box "jq -r '.model // empty' ~/.claude/settings.json" 2>/dev/null)"
   check "claude-ollama settings point Claude Code at the host Ollama" \
     "jq -e '.env.ANTHROPIC_BASE_URL == \"http://host.docker.internal:11434\" and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == \"1\"' ~/.claude/settings.json >/dev/null"
@@ -235,8 +247,12 @@ if box "grep -qs '\"ANTHROPIC_BASE_URL\": \"http://host.docker.internal:11434\"'
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/models)\" = 403"
   check "POST /v1/messages on platform.claude.com is refused at the proxy" \
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST https://platform.claude.com/v1/messages -d '{}')\" = 403"
-elif box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; then
+fi
+
+if [ "$has_claude_ollama_mixed" = 1 ]; then
   ollama_model="$(box 'printf "%s" "${STAGE_CLAUDE_OLLAMA_MODEL:-}"' 2>/dev/null)"
+  check "claude-ollama-mixed installs its root-owned wrapper" \
+    "test -x /usr/local/share/stage/claude-ollama-mixed && test ! -w /usr/local/share/stage/claude-ollama-mixed"
   check "claude-ollama-mixed leaves ~/.claude/settings.json off the host Ollama URL" \
     "jq -e '(.env.ANTHROPIC_BASE_URL // \"\") == \"\"' ~/.claude/settings.json >/dev/null"
   check "claude-ollama-mixed wraps claude on PATH" \
@@ -260,7 +276,9 @@ elif box "test -x /usr/local/share/stage/claude-ollama-mixed" >/dev/null 2>&1; t
     "test \"\$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST http://host.docker.internal:11434/v1/chat/completions -d '{}')\" = 403"
   check "api.anthropic.com stays reachable for frontier Claude sessions" \
     "status=\"\$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 https://api.anthropic.com/v1/messages)\" && test \"\$status\" != 000 && test \"\$status\" != 403"
-else
+fi
+
+if [ "$has_claude_ollama" = 0 ] && [ "$has_claude_ollama_mixed" = 0 ]; then
   echo "skip the claude-ollama checks (this sandbox does not carry claude-ollama or claude-ollama-mixed)"
 fi
 

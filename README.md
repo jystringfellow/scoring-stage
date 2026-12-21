@@ -1496,7 +1496,9 @@ itself should be local-only or mixed:
   against Anthropic as usual; invocations with `--model ollama` (resolved to the book's `model`
   argument), `--model ollama:<tag>` or any non-Anthropic `--model` tag (such as `llama3.2` or
   `gemma4:e4b`) run that process against `http://host.docker.internal:11434` with its tier defaults set
-  to the chosen local model and `CLAUDE_CODE_OAUTH_TOKEN` removed from the child environment. That lets
+  to the chosen local model and `CLAUDE_CODE_OAUTH_TOKEN` removed from the child environment (and
+  nested Anthropic `claude` calls spawned from an Ollama session scrub those `ANTHROPIC_*` overrides so
+  `claude-mixin`'s login applies again). That lets
   one orchestrator run seat frontier `claude` chairs and local `claude` chairs (for example
   `claude_code:km-claude:ollama` or `claude_code:km-claude:gemma4:e4b` in kapellmeister) in the same
   sandbox without modifying CAO. Because Anthropic stays open for the frontier chairs, routing between
@@ -1812,7 +1814,10 @@ and what has not been run live yet.
   sessions and host-Ollama `claude` sessions can run side by side in one sandbox. Routing between Anthropic and host
   Ollama is per-invocation `--model` wrapper logic rather than a proxy boundary: a process in the sandbox that calls
   Anthropic directly, invokes `/usr/local/bin/claude.stage-real`, or passes an Anthropic `--model` name still reaches
-  Anthropic. Use `books/claude-ollama` when Anthropic `/v1/**` must be refused at the proxy.
+  Anthropic. Nested Anthropic `claude` calls spawned from an Ollama session scrub the wrapper's Ollama `ANTHROPIC_*`
+  overrides and fall back to `claude-mixin`'s on-disk login, because the wrapper does not stash caller
+  `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` environment values in the Ollama process. Use `books/claude-ollama`
+  when Anthropic `/v1/**` must be refused at the proxy.
 - A book's approval covers the files in its directory. Files its host commands read, and kits it uses from outside the
   directory can change without asking again.
 

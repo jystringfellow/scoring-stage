@@ -330,6 +330,172 @@ print(json.dumps({"args": sys.argv[1:], "env": {k: os.environ.get(k) for k in ke
 	}
 }
 
+func TestTheClaudeOllamaMixedWrapperScrubsOllamaRoutingAndCredentialsForNestedAnthropicCalls(t *testing.T) {
+	lifecycle := claudeOllamaMixedExampleCapability(t, "com.docker.sandbox/lifecycle@1")
+	installStep := lifecycle["install"].([]any)[0].(map[string]any)
+	startupStep := lifecycle["startup"].([]any)[0].(map[string]any)
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	stageDir := filepath.Join(root, "share-stage")
+	homeDir := filepath.Join(root, "home")
+	for _, dir := range []string{binDir, stageDir, filepath.Join(homeDir, ".claude")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installCmd := strings.ReplaceAll(installStep["command"].(string), "/usr/local/share/stage", stageDir)
+	if out, err := exec.Command("sh", "-c", installCmd).CombinedOutput(); err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+
+	fakeRealClaude := `#!/usr/bin/env python3
+import json, os, sys
+prefixes = ("ANTHROPIC_", "CLAUDE_CODE_", "STAGE_CLAUDE_OLLAMA_")
+captured_env = {k: v for k, v in os.environ.items() if k.startswith(prefixes)}
+print(json.dumps({"args": sys.argv[1:], "env": captured_env}))
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeRealClaude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseEnv := []string{
+		"HOME=" + homeDir,
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"STAGE_CLAUDE_OLLAMA_MODEL=gemma4:e4b",
+	}
+	startupCmd := strings.ReplaceAll(startupStep["command"].(string), "/usr/local/share/stage", stageDir)
+	startup := exec.Command("sh", "-c", startupCmd)
+	startup.Env = baseEnv
+	if out, err := startup.CombinedOutput(); err != nil {
+		t.Fatalf("startup failed: %v\n%s", err, out)
+	}
+
+	type captured struct {
+		Args []string          `json:"args"`
+		Env  map[string]string `json:"env"`
+	}
+	invokeWithEnv := func(env []string, args ...string) captured {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(binDir, "claude"), args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("invoke %v failed: %v\n%s", args, err, out)
+		}
+		var got captured
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", out, err)
+		}
+		return got
+	}
+	sessionEnvFromOuter := func(base []string, outer captured) []string {
+		t.Helper()
+		merged := map[string]string{}
+		for _, entry := range base {
+			k, v, _ := strings.Cut(entry, "=")
+			merged[k] = v
+		}
+		for k, v := range outer.Env {
+			merged[k] = v
+		}
+		if len(outer.Args) >= 2 && outer.Args[0] == "--settings" {
+			var settings struct {
+				Env map[string]string `json:"env"`
+			}
+			if err := json.Unmarshal([]byte(outer.Args[1]), &settings); err != nil {
+				t.Fatalf("unmarshal outer --settings %q: %v", outer.Args[1], err)
+			}
+			for k, v := range settings.Env {
+				merged[k] = v
+			}
+		}
+		out := make([]string, 0, len(merged))
+		for k, v := range merged {
+			out = append(out, k+"="+v)
+		}
+		return out
+	}
+
+	for _, outerArgs := range [][]string{
+		{"--model", "ollama", "-p", "outer"},
+		{"--model", "ollama:claude-local", "-p", "outer"},
+	} {
+		outer := invokeWithEnv(baseEnv, outerArgs...)
+		nestedBase := sessionEnvFromOuter(baseEnv, outer)
+
+		for _, nestedAnthropicArgs := range [][]string{
+			{"-p", "nested-default"},
+			{"--model", "haiku", "-p", "nested-haiku"},
+			{"--model=claude-sonnet-4-6", "-p", "nested-sonnet"},
+			{"auth", "status"},
+		} {
+			got := invokeWithEnv(nestedBase, nestedAnthropicArgs...)
+			if !reflect.DeepEqual(got.Args, nestedAnthropicArgs) {
+				t.Errorf("outer %v -> nested %v rewrote args to %v", outerArgs, nestedAnthropicArgs, got.Args)
+			}
+			for _, forbidden := range []string{
+				"ANTHROPIC_BASE_URL",
+				"ANTHROPIC_API_KEY",
+				"ANTHROPIC_AUTH_TOKEN",
+				"ANTHROPIC_DEFAULT_OPUS_MODEL",
+				"ANTHROPIC_DEFAULT_SONNET_MODEL",
+				"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+				"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+				"STAGE_CLAUDE_OLLAMA_ROUTED",
+				"STAGE_CLAUDE_OLLAMA_ROUTED_MODEL",
+				"STAGE_CLAUDE_OLLAMA_SET_NONESSENTIAL",
+			} {
+				if val, present := got.Env[forbidden]; present {
+					t.Errorf("outer %v -> nested %v retained %s=%q", outerArgs, nestedAnthropicArgs, forbidden, val)
+				}
+			}
+		}
+
+		nestedLocal := invokeWithEnv(nestedBase, "--model", "muse-local", "-p", "nested-local")
+		if nestedLocal.Env["ANTHROPIC_BASE_URL"] != "http://host.docker.internal:11434" || nestedLocal.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "muse-local" {
+			t.Errorf("outer %v -> nested Ollama env = %v", outerArgs, nestedLocal.Env)
+		}
+	}
+
+	strippedMarkersEnv := append([]string{}, baseEnv...)
+	strippedMarkersEnv = append(strippedMarkersEnv,
+		"ANTHROPIC_BASE_URL=http://host.docker.internal:11434",
+		"ANTHROPIC_API_KEY=ollama",
+		"ANTHROPIC_AUTH_TOKEN=ollama",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL=gemma4:e4b",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL=gemma4:e4b",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL=gemma4:e4b",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+	)
+	gotFromStripped := invokeWithEnv(strippedMarkersEnv, "--model", "haiku", "-p", "nested")
+	for _, forbidden := range []string{
+		"ANTHROPIC_BASE_URL",
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_AUTH_TOKEN",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+	} {
+		if val, present := gotFromStripped.Env[forbidden]; present {
+			t.Errorf("nested call without STAGE_CLAUDE_OLLAMA_* markers retained %s=%q", forbidden, val)
+		}
+	}
+
+	callerNonessentialEnv := append([]string{}, baseEnv...)
+	callerNonessentialEnv = append(callerNonessentialEnv, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	outerWithCallerFlag := invokeWithEnv(callerNonessentialEnv, "--model", "ollama", "-p", "outer")
+	nestedWithCallerFlag := invokeWithEnv(sessionEnvFromOuter(callerNonessentialEnv, outerWithCallerFlag), "--model", "sonnet", "-p", "nested")
+	if nestedWithCallerFlag.Env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" {
+		t.Errorf("nested Anthropic call dropped caller's pre-existing CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: %v", nestedWithCallerFlag.Env)
+	}
+	if _, present := nestedWithCallerFlag.Env["ANTHROPIC_BASE_URL"]; present {
+		t.Errorf("nested Anthropic call retained ANTHROPIC_BASE_URL: %v", nestedWithCallerFlag.Env)
+	}
+}
+
 func TestComposingClaudeOllamaMixedKeepsAnthropicAndOtherAgentsBindingsIntact(t *testing.T) {
 	home := homeWith(t, `agents = ["claude", "codex", "copilot", "agy"]
 books = ["`+Resolve("../../books/claude-ollama-mixed")+`"]
