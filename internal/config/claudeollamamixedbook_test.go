@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jystringfellow/scoring-stage/internal/testutil"
 	"gopkg.in/yaml.v3"
@@ -631,4 +633,272 @@ books = ["`+Resolve("../../books/claude-ollama-mixed")+`"]
 			t.Errorf("composition lost the %s binding: %v", service, composition.Bindings)
 		}
 	}
+}
+
+func TestTheClaudeOllamaMixedWrapperForwardsDirectSigintAndPreservesProcessGroupBehavior(t *testing.T) {
+	lifecycle := claudeOllamaMixedExampleCapability(t, "com.docker.sandbox/lifecycle@1")
+	installStep := lifecycle["install"].([]any)[0].(map[string]any)
+	startupStep := lifecycle["startup"].([]any)[0].(map[string]any)
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	stageDir := filepath.Join(root, "share-stage")
+	homeDir := filepath.Join(root, "home")
+	tmpDir := filepath.Join(root, "tmp")
+	for _, dir := range []string{binDir, stageDir, filepath.Join(homeDir, ".claude"), tmpDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installCmd := strings.ReplaceAll(installStep["command"].(string), "/usr/local/share/stage", stageDir)
+	if out, err := exec.Command("sh", "-c", installCmd).CombinedOutput(); err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+
+	fakeSignalClaude := `#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+args = sys.argv[1:]
+settings_path = ""
+for idx, tok in enumerate(args):
+    if tok == "--settings" and idx + 1 < len(args):
+        settings_path = args[idx + 1]
+    elif tok.startswith("--settings="):
+        settings_path = tok.split("=", 1)[1]
+
+two_sigint = "--pty-two-sigint" in args
+count = 0
+
+def on_sigint(_signum, _frame):
+    global count
+    count += 1
+
+signal.signal(signal.SIGINT, on_sigint)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+deadline = time.monotonic() + 10.0
+if two_sigint:
+    while count < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.08)
+    first_ok = (
+        count == 1
+        and bool(settings_path)
+        and os.path.isfile(settings_path)
+        and (not os.isatty(0) or os.tcgetpgrp(0) == os.getpgrp())
+    )
+    sys.stdout.write(f"FIRST_OK={int(first_ok)} COUNT={count}\n")
+    sys.stdout.flush()
+    while count < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sys.stdout.write(f"SECOND_COUNT={count}\n")
+    sys.stdout.flush()
+    sys.exit(0 if count == 2 else 3)
+
+while count < 1 and time.monotonic() < deadline:
+    time.sleep(0.02)
+time.sleep(0.08)
+temp_existed = bool(settings_path) and os.path.isfile(settings_path)
+sys.stdout.write(json.dumps({"sigint_count": count, "temp_existed": temp_existed}) + "\n")
+sys.stdout.flush()
+sys.exit(130)
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeSignalClaude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"HOME=" + homeDir,
+		"TMPDIR=" + tmpDir,
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"STAGE_CLAUDE_OLLAMA_MODEL=gemma4:e4b",
+	}
+	startupCmd := strings.ReplaceAll(startupStep["command"].(string), "/usr/local/share/stage", stageDir)
+	startup := exec.Command("sh", "-c", startupCmd)
+	startup.Env = env
+	if out, err := startup.CombinedOutput(); err != nil {
+		t.Fatalf("startup failed: %v\n%s", err, out)
+	}
+
+	settingsFile := filepath.Join(root, "caller-settings.json")
+	if err := os.WriteFile(settingsFile, []byte(`{"env":{"EXAMPLE_SERVICE_TOKEN":"secret"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertTmpClean := func(label string) {
+		t.Helper()
+		leftovers, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("%s left temporary files behind: %v", label, leftovers)
+		}
+	}
+
+	runSignalCase := func(label string, targetGroup bool) {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(binDir, "claude"), "--settings="+settingsFile, "--model", "muse-local", "-p", "hi")
+		cmd.Env = env
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		buf := make([]byte, 64)
+		var collected strings.Builder
+		readyDeadline := time.Now().Add(3 * time.Second)
+		for !strings.Contains(collected.String(), "READY\n") {
+			if time.Now().After(readyDeadline) {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				_ = cmd.Wait()
+				t.Fatalf("%s child never printed READY; got %q", label, collected.String())
+			}
+			n, readErr := stdout.Read(buf)
+			if n > 0 {
+				collected.Write(buf[:n])
+			}
+			if readErr != nil {
+				break
+			}
+		}
+
+		target := cmd.Process.Pid
+		if targetGroup {
+			target = -cmd.Process.Pid
+		}
+		if err := syscall.Kill(target, syscall.SIGINT); err != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+			t.Fatalf("%s kill(%d, SIGINT): %v", label, target, err)
+		}
+
+		type waitResult struct {
+			rest string
+			err  error
+		}
+		done := make(chan waitResult, 1)
+		go func() {
+			var rest strings.Builder
+			tmp := make([]byte, 256)
+			for {
+				n, rErr := stdout.Read(tmp)
+				if n > 0 {
+					rest.Write(tmp[:n])
+				}
+				if rErr != nil {
+					break
+				}
+			}
+			done <- waitResult{rest: rest.String(), err: cmd.Wait()}
+		}()
+
+		select {
+		case res := <-done:
+			full := strings.TrimSpace(strings.TrimPrefix(collected.String()+res.rest, "READY\n"))
+			var report struct {
+				SigintCount int  `json:"sigint_count"`
+				TempExisted bool `json:"temp_existed"`
+			}
+			if jsonErr := json.Unmarshal([]byte(full), &report); jsonErr != nil {
+				t.Fatalf("%s invalid report %q (wait err=%v): %v", label, full, res.err, jsonErr)
+			}
+			if report.SigintCount != 1 || !report.TempExisted {
+				t.Errorf("%s report = %+v, want sigint_count=1 and temp_existed=true", label, report)
+			}
+		case <-time.After(2 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+			for _, entry := range mustReadDir(t, tmpDir) {
+				_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+			}
+			t.Fatalf("%s timed out waiting for SIGINT cancellation to reach child", label)
+		}
+		assertTmpClean(label)
+	}
+
+	runSignalCase("direct-pid-sigint", false)
+	runSignalCase("process-group-sigint", true)
+
+	ptyDriver := `
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+
+claude_bin, settings_file = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    session_pgrp = os.getpgrp()
+    proc = subprocess.Popen(
+        [claude_bin, f"--settings={settings_file}", "--model", "muse-local", "--pty-two-sigint"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+    )
+    rc = proc.wait()
+    restored = os.tcgetpgrp(slave) == session_pgrp
+    os.write(slave, f"WRAPPER_RC={rc} RESTORED={int(restored)}\n".encode())
+    os.close(slave)
+    os._exit(0 if (rc == 0 and restored) else 4)
+
+os.close(slave)
+output = b""
+
+def read_until(marker: bytes, timeout: float = 4.0):
+    global output
+    end = time.monotonic() + timeout
+    while marker not in output and time.monotonic() < end:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if ready:
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+    return marker in output
+
+if not read_until(b"READY"):
+    os.kill(pid, signal.SIGKILL)
+    sys.stderr.write(f"missing READY: {output!r}\n")
+    sys.exit(1)
+os.write(master, b"\x03")
+if not read_until(b"FIRST_OK=1 COUNT=1"):
+    os.kill(pid, signal.SIGKILL)
+    sys.stderr.write(f"first Ctrl-C failed: {output!r}\n")
+    sys.exit(1)
+os.write(master, b"\x03")
+if not read_until(b"WRAPPER_RC=0 RESTORED=1"):
+    os.kill(pid, signal.SIGKILL)
+    sys.stderr.write(f"second Ctrl-C or pgrp restore failed: {output!r}\n")
+    sys.exit(1)
+_, status = os.waitpid(pid, 0)
+os.close(master)
+sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 1)
+`
+	ptyCmd := exec.Command("python3", "-c", ptyDriver, filepath.Join(binDir, "claude"), settingsFile)
+	ptyCmd.Env = env
+	if ptyOut, err := ptyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("controlling PTY Ctrl-C check failed: %v\n%s", err, ptyOut)
+	}
+	assertTmpClean("controlling-pty-sigint")
+}
+
+func mustReadDir(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
 }

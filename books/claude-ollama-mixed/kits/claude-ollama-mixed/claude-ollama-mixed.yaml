@@ -296,6 +296,10 @@ capabilities:
                     sys.exit(2)
 
                 temp_files = []
+                tty_fd = None
+                wrapper_pgrp = os.getpgrp()
+                handed_off_tty = False
+                rc = 1
                 try:
                     if settings_slots:
                         for kind, index, raw_settings in settings_slots:
@@ -310,17 +314,62 @@ capabilities:
                     if not temp_files:
                         os.execve(real_claude, [real_claude, *args], child_env)
 
-                    proc = subprocess.Popen([real_claude, *args], env=child_env)
+                    if os.isatty(0) and os.isatty(1):
+                        try:
+                            tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
+                            if os.tcgetpgrp(tty_fd) == wrapper_pgrp and os.tcgetpgrp(0) == wrapper_pgrp:
+                                handed_off_tty = True
+                        except OSError:
+                            if tty_fd is not None:
+                                try:
+                                    os.close(tty_fd)
+                                except OSError:
+                                    pass
+                                tty_fd = None
+
+                    proc = None
+                    pending_sig = None
 
                     def forward_signal(signum, _frame):
+                        nonlocal pending_sig
+                        if proc is None:
+                            pending_sig = signum
+                            return
                         if proc.poll() is None:
                             try:
-                                proc.send_signal(signum)
+                                os.killpg(proc.pid, signum)
+                            except OSError:
+                                try:
+                                    proc.send_signal(signum)
+                                except OSError:
+                                    pass
+
+                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(sig, forward_signal)
+
+                    def setup_child():
+                        os.setpgid(0, 0)
+                        if handed_off_tty:
+                            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                            try:
+                                os.tcsetpgrp(0, os.getpid())
                             except OSError:
                                 pass
+                            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
 
-                    for sig in (signal.SIGTERM, signal.SIGHUP):
-                        signal.signal(sig, forward_signal)
+                    proc = subprocess.Popen(
+                        [real_claude, *args],
+                        env=child_env,
+                        preexec_fn=setup_child,
+                    )
+                    if handed_off_tty and tty_fd is not None:
+                        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                        try:
+                            os.tcsetpgrp(tty_fd, proc.pid)
+                        except OSError:
+                            pass
+                    if pending_sig is not None:
+                        forward_signal(pending_sig, None)
 
                     while True:
                         try:
@@ -329,6 +378,17 @@ capabilities:
                         except KeyboardInterrupt:
                             continue
                 finally:
+                    if handed_off_tty and tty_fd is not None:
+                        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                        try:
+                            os.tcsetpgrp(tty_fd, wrapper_pgrp)
+                        except OSError:
+                            pass
+                    if tty_fd is not None:
+                        try:
+                            os.close(tty_fd)
+                        except OSError:
+                            pass
                     for temp_path in temp_files:
                         try:
                             os.unlink(temp_path)
