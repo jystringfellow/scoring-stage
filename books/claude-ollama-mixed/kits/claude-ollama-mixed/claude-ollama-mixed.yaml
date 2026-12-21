@@ -314,7 +314,7 @@ capabilities:
                     if not temp_files:
                         os.execve(real_claude, [real_claude, *args], child_env)
 
-                    if os.isatty(0) and os.isatty(1):
+                    if os.isatty(0):
                         try:
                             tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
                             if os.tcgetpgrp(tty_fd) == wrapper_pgrp and os.tcgetpgrp(0) == wrapper_pgrp:
@@ -335,7 +335,7 @@ capabilities:
                         if proc is None:
                             pending_sig = signum
                             return
-                        if proc.poll() is None:
+                        if proc.returncode is None:
                             try:
                                 os.killpg(proc.pid, signum)
                             except OSError:
@@ -344,8 +344,27 @@ capabilities:
                                 except OSError:
                                     pass
 
-                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    def resume_child():
+                        if proc is None or proc.returncode is not None:
+                            return
+                        if handed_off_tty and tty_fd is not None:
+                            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                            try:
+                                if os.tcgetpgrp(tty_fd) == wrapper_pgrp:
+                                    os.tcsetpgrp(tty_fd, proc.pid)
+                            except OSError:
+                                pass
+                        try:
+                            os.killpg(proc.pid, signal.SIGCONT)
+                        except OSError:
+                            pass
+
+                    def on_sigcont(_signum, _frame):
+                        resume_child()
+
+                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
                         signal.signal(sig, forward_signal)
+                    signal.signal(signal.SIGCONT, on_sigcont)
 
                     def setup_child():
                         os.setpgid(0, 0)
@@ -373,15 +392,47 @@ capabilities:
 
                     while True:
                         try:
-                            rc = proc.wait()
-                            break
+                            _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                        except InterruptedError:
+                            continue
                         except KeyboardInterrupt:
                             continue
+                        if os.WIFSTOPPED(status):
+                            stop_sig = os.WSTOPSIG(status)
+                            if handed_off_tty and tty_fd is not None:
+                                signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                                try:
+                                    if os.tcgetpgrp(tty_fd) == proc.pid:
+                                        os.tcsetpgrp(tty_fd, wrapper_pgrp)
+                                except OSError:
+                                    pass
+                            suspend_sig = stop_sig
+                            try:
+                                is_session_pgrp = os.getpgrp() == os.getsid(0)
+                            except OSError:
+                                is_session_pgrp = False
+                            if suspend_sig in (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU) and is_session_pgrp:
+                                suspend_sig = signal.SIGSTOP
+                            if suspend_sig != signal.SIGSTOP:
+                                signal.signal(suspend_sig, signal.SIG_DFL)
+                            os.kill(os.getpid(), suspend_sig)
+                            signal.signal(signal.SIGTSTP, forward_signal)
+                            resume_child()
+                            continue
+                        if os.WIFSIGNALED(status):
+                            rc = -os.WTERMSIG(status)
+                        elif os.WIFEXITED(status):
+                            rc = os.WEXITSTATUS(status)
+                        else:
+                            rc = 1
+                        proc.returncode = rc
+                        break
                 finally:
-                    if handed_off_tty and tty_fd is not None:
+                    if handed_off_tty and tty_fd is not None and proc is not None:
                         signal.signal(signal.SIGTTOU, signal.SIG_IGN)
                         try:
-                            os.tcsetpgrp(tty_fd, wrapper_pgrp)
+                            if os.tcgetpgrp(tty_fd) == proc.pid:
+                                os.tcsetpgrp(tty_fd, wrapper_pgrp)
                         except OSError:
                             pass
                     if tty_fd is not None:

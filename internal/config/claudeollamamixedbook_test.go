@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -901,4 +902,319 @@ func mustReadDir(t *testing.T, dir string) []os.DirEntry {
 		t.Fatal(err)
 	}
 	return entries
+}
+
+func TestTheClaudeOllamaMixedWrapperHandsOffTerminalWithPipedStdoutAndSuspendsOnCtrlZ(t *testing.T) {
+	lifecycle := claudeOllamaMixedExampleCapability(t, "com.docker.sandbox/lifecycle@1")
+	installStep := lifecycle["install"].([]any)[0].(map[string]any)
+	startupStep := lifecycle["startup"].([]any)[0].(map[string]any)
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	stageDir := filepath.Join(root, "share-stage")
+	homeDir := filepath.Join(root, "home")
+	tmpDir := filepath.Join(root, "tmp")
+	for _, dir := range []string{binDir, stageDir, filepath.Join(homeDir, ".claude"), tmpDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	installCmd := strings.ReplaceAll(installStep["command"].(string), "/usr/local/share/stage", stageDir)
+	if out, err := exec.Command("sh", "-c", installCmd).CombinedOutput(); err != nil {
+		t.Fatalf("install failed: %v\n%s", err, out)
+	}
+
+	fakeInteractiveClaude := `#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+settings_path = ""
+for idx, tok in enumerate(args):
+    if tok == "--settings" and idx + 1 < len(args):
+        settings_path = args[idx + 1]
+    elif tok.startswith("--settings="):
+        settings_path = tok.split("=", 1)[1]
+
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+line = sys.stdin.readline().strip()
+fg_ok = os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()
+file_ok = bool(settings_path) and os.path.isfile(settings_path)
+sys.stdout.write(f"DONE line={line} fg={int(fg_ok)} file={int(file_ok)}\n")
+sys.stdout.flush()
+sys.exit(0 if (line and fg_ok and file_ok) else 5)
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeInteractiveClaude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"HOME=" + homeDir,
+		"TMPDIR=" + tmpDir,
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"STAGE_CLAUDE_OLLAMA_MODEL=gemma4:e4b",
+	}
+	startupCmd := strings.ReplaceAll(startupStep["command"].(string), "/usr/local/share/stage", stageDir)
+	startup := exec.Command("sh", "-c", startupCmd)
+	startup.Env = env
+	if out, err := startup.CombinedOutput(); err != nil {
+		t.Fatalf("startup failed: %v\n%s", err, out)
+	}
+
+	settingsFile := filepath.Join(root, "caller-settings.json")
+	if err := os.WriteFile(settingsFile, []byte(`{"env":{"EXAMPLE_SERVICE_TOKEN":"secret"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runDriver := func(script string, args ...string) ([]byte, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		fullArgs := append([]string{"-c", script}, args...)
+		cmd := exec.CommandContext(ctx, "python3", fullArgs...)
+		cmd.Env = env
+		cmd.WaitDelay = 500 * time.Millisecond
+		return cmd.CombinedOutput()
+	}
+
+	pipedStdoutDriver := `
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+
+claude_bin, settings_file = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+pipe_r, pipe_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.close(pipe_r)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    shell_pgrp = os.getpgrp()
+
+    def launch_job():
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.tcsetpgrp(0, os.getpid())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+    proc = subprocess.Popen(
+        [claude_bin, f"--settings={settings_file}", "--model", "muse-local"],
+        stdin=slave,
+        stdout=pipe_w,
+        stderr=pipe_w,
+        preexec_fn=launch_job,
+        close_fds=True,
+    )
+    os.close(pipe_w)
+    deadline = time.monotonic() + 2.0
+    while True:
+        wpid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+        if wpid == proc.pid:
+            if os.WIFSTOPPED(status):
+                sys.stderr.write(f"child stopped sig={os.WSTOPSIG(status)}\n")
+                sys.stderr.flush()
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGCONT)
+                except OSError:
+                    pass
+                os._exit(6)
+            rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 7
+            break
+        if time.monotonic() >= deadline:
+            sys.stderr.write("child deadline reached\n")
+            sys.stderr.flush()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            os._exit(8)
+        time.sleep(0.02)
+    os.tcsetpgrp(slave, shell_pgrp)
+    os.close(slave)
+    os._exit(rc)
+
+os.close(slave)
+os.close(pipe_w)
+captured = b""
+
+def wait_pipe(marker: bytes, timeout: float = 2.0):
+    global captured
+    end = time.monotonic() + timeout
+    while marker not in captured and time.monotonic() < end:
+        ready, _, _ = select.select([pipe_r], [], [], 0.05)
+        if ready:
+            chunk = os.read(pipe_r, 1024)
+            if not chunk:
+                break
+            captured += chunk
+    return marker in captured
+
+if not wait_pipe(b"READY"):
+    sys.stderr.write(f"piped-stdout missing READY: {captured!r}\n")
+    sys.stderr.flush()
+    os.kill(pid, signal.SIGKILL)
+    sys.exit(1)
+os.write(master, b"piped-input\n")
+if not wait_pipe(b"DONE line=piped-input fg=1 file=1"):
+    sys.stderr.write(f"piped-stdout missing DONE: {captured!r}\n")
+    sys.stderr.flush()
+    os.kill(pid, signal.SIGKILL)
+    sys.exit(1)
+while select.select([master], [], [], 0.05)[0]:
+    try:
+        if not os.read(master, 1024):
+            break
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+os.close(pipe_r)
+os.close(master)
+sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 1)
+`
+	if out, err := runDriver(pipedStdoutDriver, filepath.Join(binDir, "claude"), settingsFile); err != nil {
+		for _, entry := range mustReadDir(t, tmpDir) {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+		t.Errorf("PTY stdin with piped stdout failed: %v\n%s", err, out)
+	}
+	if leftovers := mustReadDir(t, tmpDir); len(leftovers) != 0 {
+		for _, entry := range leftovers {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+		t.Errorf("piped-stdout left temporary files behind: %v", leftovers)
+	}
+
+	ctrlZDriver := `
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+
+claude_bin, settings_file, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+status_r, status_w = os.pipe()
+resume_r, resume_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.close(status_r)
+    os.close(resume_w)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    shell_pgrp = os.getpgrp()
+
+    def launch_job():
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.tcsetpgrp(0, os.getpid())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+    proc = subprocess.Popen(
+        [claude_bin, f"--settings={settings_file}", "--model", "muse-local"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        preexec_fn=launch_job,
+        close_fds=True,
+    )
+
+    deadline = time.monotonic() + 2.0
+    stopped = False
+    while time.monotonic() < deadline:
+        wpid, st = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+        if wpid == proc.pid and os.WIFSTOPPED(st):
+            stopped = True
+            break
+        time.sleep(0.02)
+    if not stopped:
+        os.write(status_w, b"WRAPPER_DID_NOT_STOP\n")
+        os.close(status_w)
+        os.killpg(proc.pid, signal.SIGTERM)
+        time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGKILL)
+        os._exit(9)
+
+    os.tcsetpgrp(slave, shell_pgrp)
+    has_temp = len(os.listdir(tmp_dir)) == 1
+    os.write(status_w, f"STOPPED temp={int(has_temp)} shell_fg={int(os.tcgetpgrp(slave) == shell_pgrp)}\n".encode())
+    os.close(status_w)
+
+    os.read(resume_r, 16)
+    os.close(resume_r)
+    os.tcsetpgrp(slave, proc.pid)
+    os.killpg(proc.pid, signal.SIGCONT)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        wpid, st = os.waitpid(proc.pid, os.WNOHANG)
+        if wpid == proc.pid:
+            os.tcsetpgrp(slave, shell_pgrp)
+            rc = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 10
+            os.close(slave)
+            os._exit(rc)
+        time.sleep(0.02)
+    os.killpg(proc.pid, signal.SIGTERM)
+    time.sleep(0.1)
+    os.killpg(proc.pid, signal.SIGKILL)
+    os._exit(11)
+
+os.close(slave)
+os.close(status_w)
+os.close(resume_r)
+pty_out = b""
+
+def read_pty_until(marker: bytes, timeout: float = 2.0):
+    global pty_out
+    end = time.monotonic() + timeout
+    while marker not in pty_out and time.monotonic() < end:
+        ready, _, _ = select.select([master], [], [], 0.05)
+        if ready:
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            pty_out += chunk
+    return marker in pty_out
+
+if not read_pty_until(b"READY"):
+    os.kill(pid, signal.SIGKILL)
+    sys.stderr.write(f"ctrl-z missing READY: {pty_out!r}\n")
+    sys.exit(1)
+
+os.write(master, b"\x1a")
+shell_report = os.read(status_r, 256)
+os.close(status_r)
+if b"STOPPED temp=1 shell_fg=1" not in shell_report:
+    _, _ = os.waitpid(pid, 0)
+    sys.stderr.write(f"ctrl-z wrapper did not suspend cleanly: {shell_report!r} pty={pty_out!r}\n")
+    sys.exit(1)
+
+os.write(resume_w, b"fg\n")
+os.close(resume_w)
+time.sleep(0.05)
+os.write(master, b"after-fg\n")
+if not read_pty_until(b"DONE line=after-fg fg=1 file=1"):
+    _, _ = os.waitpid(pid, 0)
+    sys.stderr.write(f"ctrl-z fg resume failed: {pty_out!r}\n")
+    sys.exit(1)
+
+_, status = os.waitpid(pid, 0)
+os.close(master)
+sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 1)
+`
+	if out, err := runDriver(ctrlZDriver, filepath.Join(binDir, "claude"), settingsFile, tmpDir); err != nil {
+		for _, entry := range mustReadDir(t, tmpDir) {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+		t.Errorf("Ctrl-Z suspend and fg resume failed: %v\n%s", err, out)
+	}
+	if leftovers := mustReadDir(t, tmpDir); len(leftovers) != 0 {
+		for _, entry := range leftovers {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+		t.Errorf("Ctrl-Z check left temporary files behind: %v", leftovers)
+	}
 }
